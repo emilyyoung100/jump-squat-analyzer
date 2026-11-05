@@ -1,0 +1,9 @@
+# local test media: a hard-linked clip used to test the analyzer by hand.
+# (git add -f demo.mp4 if you ever deliberately want to commit a clip.)
+_test_clip.*
+
+# tooling / editor cruft
+__pycache__/
+.DS_Store
+Thumbs.db
+*.log

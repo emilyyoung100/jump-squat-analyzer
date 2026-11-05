@@ -46,21 +46,46 @@ that file — the app will report `source: 120 fps` and analyze every frame.
 Webcam capture asks for `frameRate: { ideal: 120, max: 240 }`, records at whatever the
 camera actually delivers, and tells you that number. Most webcams cap at 30 fps.
 
-**Auto-trim (✂, on by default):** for clips over 4 s, the app first scans the whole
-file at 12 fps to find where the rep actually is — feet-off-floor runs for jumps, elbow
-minima for push-ups, joint motion energy as a fallback — then analyzes only that window.
-It keeps 1.2 s of standing before the rep and 0.6 s after, because the floor line, the
-standing baseline hip height and the start of the countermovement are all calibrated from
-those frames; trimming to the exact takeoff frame would break the calibration, so that
-tail is not dead time. On a 10 s clip with one jump this typically cuts ~5 s of standing
-and walking, which is also what makes 120 fps affordable. The window used is reported in
-the results and in the export, and playback loops just that window. Untick the box to
-analyze the full file.
+**How sampling actually works (and why it used to hang):** the app steps through the
+clip **one presented frame at a time** — play, wait for the next frame the decoder
+delivers, pause, run the pose model, repeat. It does *not* teleport the playhead with
+`currentTime` seeks: on real footage a paused seek completes its `seeked` event in a
+few milliseconds but then never delivers a frame, and the old loop waited on it forever
+(13-second clip, 30 minutes, no result). Frame stepping also decouples accuracy from
+speed — a slow machine takes longer instead of silently dropping frames. On this
+machine's GPU that costs 24–55 ms per frame, so a 13 s 30 fps clip analyzes in about
+30 s. If a pass can't finish, it stops early and says how many frames it got rather
+than appearing frozen; lower the sample rate to cover a longer clip in one pass.
+
+**Auto-trim (✂, on by default):** the app plays the file once, tracking every frame,
+and then *scores* only the window where the rep actually is — feet-off-floor runs for
+jumps, elbow minima for push-ups, joint motion energy as a fallback — keeping 1.2 s of
+standing before the rep and 0.6 s after. Those kept frames are not dead time: the floor
+line, the standing baseline hip height and the start of the countermovement are all
+calibrated from them, so trimming to the exact takeoff frame would break the
+measurement. On the 12.85 s test clip it cuts 9.1 s of standing and walking. The window
+used is reported in the results and the export, and playback loops just that window.
+Untick the box to score the whole file.
 
 Known limits of the trimmer: with several jump attempts in one clip it keeps the
 **highest** flight only; if the rep starts within ~1 s of the first frame the pre-roll is
 clipped and the baseline comes from fewer frames; a clip with no clear live/dead contrast
 (walking around the whole time) is left untrimmed rather than guessed at.
+
+**When the app refuses to believe its own numbers:** flight time drives jump height,
+takeoff velocity, power and the explosiveness score, so a bad flight window silently
+poisons everything downstream. Two cross-checks have to pass before flight time is
+used at all. First, the feet are tracked as the **lowest visible point of the whole
+foot** (heel and toe included) — timing flight from the ankle alone counts the ~10 cm
+the ankle climbs when an athlete rises onto their toes while still planted. Second, the
+flight time has to *imply* the height the hips actually reached (`h = g·t²/8`, within
+about a factor of 2). Walking trips the first test and looks like continuous flight — a
+real clip read 7.8 s of "airborne" for a body that rose half a metre — so it is rejected
+rather than reported. When height cannot be verified the app says so in red, explains
+the specific reason (too few frames, feet never left the floor, walking, or a
+time-stretched slow-motion file), stops quoting benchmark comparisons built on it, caps
+the composite score at 62 and Explosiveness at 40, and leaves the angle and symmetry
+scores alone, because those still measure fine.
 
 **Clip speed selector:** a slow-motion file is already time-stretched (e.g. 240 fps footage
 saved as a 120 fps file plays at ½ speed, so its timestamps run half as fast as real time).
@@ -113,3 +138,16 @@ download the ~10 MB pose model — analysis itself runs on your device).
 2-D single-camera estimates are coaching-grade, not force-plate grade. Occlusion
 (other players), motion blur, high frame-rate TV footage, and camera panning will
 degrade numbers. Use trends across sessions, not any single absolute value.
+
+**Codecs:** iPhone records H.265/HEVC, which the browser must be able to decode. On
+Windows that means the HEVC Video Extensions; without them the clip loads, shows a
+duration, and then never decodes a frame — the app now tests one real frame when you
+load a file and tells you the file is undecodable instead of appearing to hang. On a
+machine with no usable GPU the pose model falls back from the GPU delegate to the CPU,
+which is roughly 3× slower, and says so.
+
+**Testing:** `node tests/findwindow.test.mjs` runs the rep-window finder against
+synthetic clips (jump with a walk-in, push-up triples, a static clip, a clip that is
+all rep, game footage, a 12 cm hop, landmark jitter, and rising onto the toes) and
+asserts it finds the rep in the first two and refuses to trim the rest. It exits
+non-zero on any regression.

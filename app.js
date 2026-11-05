@@ -76,6 +76,31 @@ document.querySelectorAll(".tab").forEach(btn => {
 /* =========================================================
    VIDEO INPUT
 ========================================================= */
+/* Can this browser actually decode the file? iPhone records H.265/HEVC: the container
+   opens fine (so duration is known and the UI looks happy) but no picture ever decodes,
+   which otherwise shows up as an analysis that never finishes. Test one real frame. */
+async function decodeCheck(name) {
+  const v = srcVideo;
+  try {
+    await new Promise(r => v.readyState >= 1 ? r() : waitEvent(v, "loadedmetadata"));
+  } catch (e) { /* fall through to the frame test */ }
+  if (!isFinite(v.duration) || v.duration <= 0)
+    return `${name}: the browser cannot read this file's duration. Re-export it as MP4/H.264 and try again.`;
+  if (!v.videoWidth)
+    return `${name}: no video track could be decoded (${v.videoWidth}×${v.videoHeight}).`;
+  try {
+    v.currentTime = Math.min(0.2, v.duration / 2);
+    await withTimeout(nextFrame(v), 10000, "First frame decode");
+  } catch (e) {
+    const hevc = !v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') && !v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"');
+    return `${name}: no video frame could be decoded, so there is nothing to analyze.` +
+      (hevc ? ` iPhone clips are usually H.265/HEVC — install the "HEVC Video Extensions" from the Microsoft Store, or re-export/shrink the clip as H.264.` :
+              ` Try converting the clip to MP4/H.264.`);
+  }
+  v.currentTime = 0;
+  return null;
+}
+
 $("fileInput").onchange = async e => {
   const f = e.target.files[0];
   if (!f) return;
@@ -85,6 +110,8 @@ $("fileInput").onchange = async e => {
   $("fpsInfo").textContent = "reading frame rate…";
   detectedFps = null; samplesInfo = null;
   status("Video loaded: " + f.name + ". Press Analyze.");
+  const bad = await decodeCheck(f.name);
+  if (bad) { $("fpsInfo").textContent = "this file cannot be decoded"; $("analyzeBtn").disabled = true; status(bad, true); return; }
   const fps = await probeSourceFps();
   if (!fps) { $("fpsInfo").textContent = "frame rate unknown — will auto-cap while sampling"; return; }
   detectedFps = fps;
@@ -150,14 +177,33 @@ $("recBtn").onclick = () => {
 /* =========================================================
    MODEL
 ========================================================= */
+let delegateInUse = null;
+
 async function ensureModel() {
   if (landmarker) return;
   setProgress(0, "Loading AI pose model (~10 MB, one-time)…");
   const vision = await FilesetResolver.forVisionTasks(CDN_WASM);
-  landmarker = await PoseLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: MODEL_URL, delegate: "GPU" },
-    runningMode: "VIDEO", numPoses: 1
-  });
+  /* GPU is several times faster but needs a working WebGL2 context. Blocked GPUs,
+     old drivers, remote desktops and headless browsers fail it — and until now that
+     failure surfaced as a generic "try reloading". Try GPU, fall back to CPU. */
+  let lastErr = null;
+  for (const delegate of ["GPU", "CPU"]) {
+    try {
+      landmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MODEL_URL, delegate },
+        runningMode: "VIDEO", numPoses: 1
+      });
+      delegateInUse = delegate;
+      if (delegate === "CPU") status("Pose model is running on the CPU (no usable GPU) — expect slower analysis.", true);
+      return;
+    } catch (e) {
+      lastErr = e;
+      landmarker = null;
+    }
+  }
+  throw "The pose model could not start on this browser (" +
+        String(lastErr?.message || lastErr).slice(0, 160) +
+        "). Check your internet connection (the model downloads from a CDN) and that hardware acceleration is enabled in the browser.";
 }
 
 /* =========================================================
@@ -174,11 +220,26 @@ const nextFrame = v => v.requestVideoFrameCallback
   : new Promise(r => requestAnimationFrame(r));
 
 const MAX_SAMPLES = 2600;   // cap on pose detections per clip (time budget)
+/* One definition of "bottom of a push-up", shared by the trimmer and the analyzer.
+   They used to disagree (115° vs 110°): the trimmer would find reps in a window the
+   analyzer then declared empty, and the clip failed with "No push-up reps detected". */
+const PUSHUP_BOTTOM_DEG = 110;
+/* Longest stretch we sample. Not a technical limit — sampling is now one forward
+   playthrough, so a 3-minute clip would simply take 3 minutes and mostly be
+   standing around. Say so instead of truncating in silence. */
+const MAX_CLIP = 30;
 const STD_RATES = [23.98, 24, 25, 30, 48, 50, 60, 90, 100, 120, 150, 200, 240];
 const roundFps = f => STD_RATES.find(x => Math.abs(f - x) < x * 0.06) ?? Math.round(f);
 
 let detectedFps = null;     // real frame rate of the loaded file
 let samplesInfo = null;     // what we actually ended up sampling
+
+/* MediaPipe requires STRICTLY increasing timestamps for the entire lifetime of the
+   landmarker. Seeding a fresh performance.now() per pass goes backwards relative to
+   a counter the previous pass already advanced (the coarse scan ticks +1 ms per
+   frame, which outruns the clock on fast seeks), and the graph dies with
+   "Packet timestamp mismatch". One shared, never-reset counter fixes it. */
+let mpTs = Math.round(performance.now());
 
 /* Learn the file's frame rate by counting real decoded frames over ~0.7 s. */
 async function probeSourceFps() {
@@ -209,36 +270,143 @@ async function probeSourceFps() {
   });
 }
 
-/* Seek-sample the video between [from, to]. Shared by the coarse scan (which
-   finds where the rep actually is) and the fine pass (which analyzes it). */
-async function collectSamples({ fps, from = 0, to, label = "Tracking pose" }) {
+/* Race a promise against a deadline, so one stalled frame cannot hang the run. */
+const withTimeout = (p, ms, what) => Promise.race([
+  p,
+  new Promise((_, rej) => setTimeout(() => {
+    const e = new Error(`${what} timed out after ${ms / 1000}s`);
+    e.timeout = true;
+    rej(e);
+  }, ms))
+]);
+
+let cancelRequested = false;
+let budgetHit = false;
+
+/* ── Sampling by continuous playback ──────────────────────────────────────
+   Teleporting the playhead (currentTime = t, wait for "seeked") looks simple,
+   but it is the least reliable thing you can ask a browser to do: every seek
+   tears down and restarts the decoder, and when the decoder fails to deliver,
+   "seeked" never fires and the loop waits forever. That is why a 13-second clip
+   ran for half an hour on real footage.
+
+   Measured on a real 12.85 s 1080p HEVC clip in Chrome:
+     • playing forward delivers all 385 frames in 12.9 s, 0 dropped, and every
+       frame the decoder presents is a genuine source frame with its own
+       presentation timestamp;
+     • one paused seek issued after the clip had been played delivered nothing
+       in 8 s (and the old loop would have waited on it indefinitely).
+   So we play the file once and take the frames Chrome presents. The cost is
+   bounded by the clip's own length — no hangs, no wasted decode. */
+const STALL_MS = 4000;
+
+const nextFrameMeta = v => new Promise(res => {
+  v.requestVideoFrameCallback((now, meta) => res(meta));
+});
+
+/* One seek, with an escape hatch: if the browser will not complete it, rebuild
+   the media pipeline and try again rather than waiting on "seeked". */
+async function seekTo(t) {
+  const v = srcVideo;
+  if (Math.abs(v.currentTime - t) < 0.02) return true;
+  v.pause();
+  v.currentTime = t;
+  try { await withTimeout(waitEvent(v, "seeked"), STALL_MS, "Seek"); return true; }
+  catch (e) {
+    try { v.load(); await withTimeout(waitEvent(v, "loadedmetadata"), 8000, "Reload"); } catch (ignored) { /* still try */ }
+    v.currentTime = t;
+    try { await withTimeout(waitEvent(v, "seeked"), STALL_MS, "Seek after reload"); return true; }
+    catch (ignored) { return false; }
+  }
+}
+
+/* Advance exactly one frame at a time: play, wait for the next frame the decoder
+   presents, pause, run the model on that frame. Decoupling from real time is the
+   whole point — a slow machine then takes longer instead of silently dropping
+   frames. (Measured on the continuous-playback version: a 12.85 s 30 fps clip
+   yielded only 42 of its 385 frames because the model cost more than 33 ms, and
+   the analysis of those 42 frames reported a 10 s flight time and a 111 mph
+   takeoff velocity. Frame stepping analyzed every frame at 24-55 ms each.)
+   `stride` applies the requested sample rate by skipping detections, never by
+   inventing frames the camera never recorded. */
+async function collectSamples({ stride = 1, from = 0, to, label = "Tracking pose", budgetMs = 150000 }) {
   const v = srcVideo;
   const out = [];
-  const step = 1 / fps;
   const span = Math.max(0.01, to - from);
   const wallStart = performance.now();
-  let ts = performance.now(), lastT = -1;
-  for (let t = from; t <= to; t += step) {
-    const target = Math.min(t, v.duration - 0.001);
-    v.currentTime = target;
-    await waitEvent(v, "seeked");
-    const meta = await nextFrame(v);
-    const mediaTime = meta && Number.isFinite(meta.mediaTime) ? meta.mediaTime : null;
-    const stamp = mediaTime !== null && mediaTime >= lastT ? mediaTime : target;
-    if (lastT >= 0 && stamp - lastT < step * 0.45) continue;   // decoder served the same frame twice
-    lastT = stamp;
-    const res = landmarker.detectForVideo(v, ++ts);
+  budgetHit = false;
+  let n = 0, stalls = 0, tsBase = null, lastT = -1;
+
+  await seekTo(from);
+
+  while (true) {
+    if (cancelRequested) { status(`Cancelled after ${out.length} poses.`, true); break; }
+    const elapsed = performance.now() - wallStart;
+    if (elapsed > budgetMs) {
+      budgetHit = true;
+      status(`Stopped after ${Math.round(elapsed / 1000)}s — showing results for the ${out.length} frames it reached.`, true);
+      break;
+    }
+
+    /* One step forward. If the decoder stops cooperating, nudge the playhead and
+       try again; three dead steps in a row ends the pass instead of hanging it. */
+    let meta = null;
+    try {
+      await v.play().catch(() => {});
+      meta = await withTimeout(nextFrameMeta(v), STALL_MS, "Frame delivery");
+      v.pause();
+      stalls = 0;
+    } catch (err) {
+      v.pause();
+      if (v.ended) break;
+      stalls++;
+      if (stalls >= 3) { budgetHit = true; status(`The decoder stopped delivering frames at ${v.currentTime.toFixed(1)} s — analyzing the ${out.length} frames captured before that.`, true); break; }
+      setProgress((v.currentTime - from) / span, `${label} decoder stalled, nudging forward (${stalls})…`);
+      await seekTo(Math.min(to - 0.05, Math.max(from, v.currentTime + 0.4)));
+      continue;
+    }
+
+    const t = Number.isFinite(meta.mediaTime) ? meta.mediaTime : v.currentTime;
+    if (t > to + 1e-3 || v.ended) break;
+    if (t <= lastT + 1e-4) {                      // the decoder offered the same frame twice
+      if (++stalls > 6) { budgetHit = true; status(`Frame delivery looped at ${t.toFixed(2)} s — analyzing the ${out.length} frames captured so far.`, true); break; }
+      continue;
+    }
+    lastT = t;
+    if (t < from - 0.05) continue;                // the seek landed a little early
+
+    const frac = (t - from) / span;
+    const eta = frac > 0.03 ? Math.max(0, Math.round(elapsed / frac * (1 - frac) / 1000)) : null;
+    setProgress(frac, `${label} ${Math.round(100 * frac)}% · frame ${out.length} · ${Math.round(elapsed / 1000)}s${eta !== null ? ` · ~${eta}s left` : ""}`);
+
+    /* Fail fast, and say why: 12% of the way in we know the pace this machine is
+       keeping. Continuing at a pace that cannot finish is indistinguishable from a
+       frozen page, which is the failure we are trying to remove. */
+    if (frac > 0.12 && elapsed / frac > budgetMs) {
+      budgetHit = true;
+      status(`This machine is tracking about ${(1000 / (elapsed / n)).toFixed(0)} frames/s — the whole clip would need ${Math.round(elapsed / frac)}s, over the ${Math.round(budgetMs / 1000)}s limit. Stopped with ${out.length} frames analyzed; pick a lower sample rate to cover the clip in one pass.`, true);
+      break;
+    }
+
+    if (n++ % stride) continue;
+
+    /* Real presentation timestamps, shifted so the sequence continues after the
+       previous pass: strictly increasing (MediaPipe's hard requirement) while
+       still carrying the true inter-frame spacing it uses to smooth landmarks. */
+    const tMs = Math.round(t * 1000);
+    if (tsBase === null) tsBase = mpTs + 1 - tMs;
+    mpTs = Math.max(tsBase + tMs, mpTs + 1);
+
+    const res = landmarker.detectForVideo(v, mpTs);
     if (res.landmarks?.length) {
       const lm = res.landmarks[0];
       if ((lm[LM.L_HIP].visibility ?? 1) > 0.3 || (lm[LM.R_HIP].visibility ?? 1) > 0.3) {
-        out.push({ t: stamp, pts: toPixels(lm, v), world: res.worldLandmarks?.[0] });
+        out.push({ t, pts: toPixels(lm, v), world: res.worldLandmarks?.[0] });
       }
     }
-    const done = performance.now() - wallStart;
-    const frac = span > 0 ? (target - from) / span : 1;
-    const eta = frac > 0.05 ? Math.max(0, Math.round(done / frac * (1 - frac) / 1000)) : null;
-    setProgress(frac, `${label} ${Math.round(100 * frac)}% · ${out.length} poses${eta !== null ? ` · ~${eta}s left` : ""}`);
   }
+
+  v.pause();
   return out;
 }
 
@@ -260,11 +428,11 @@ function findWindow(sims, mode, dur) {
     const el = smooth(sims.map(s => (ang(s.pts[LM.L_SHO], s.pts[LM.L_ELB], s.pts[LM.L_WRI]) +
                                      ang(s.pts[LM.R_SHO], s.pts[LM.R_ELB], s.pts[LM.R_WRI])) / 2), 3);
     const lows = [];
-    for (let i = 1; i < n - 1; i++) if (el[i] < 115 && el[i] <= el[i - 1] && el[i] <= el[i + 1]) lows.push(i);
+    for (let i = 1; i < n - 1; i++) if (el[i] < PUSHUP_BOTTOM_DEG && el[i] <= el[i - 1] && el[i] <= el[i + 1]) lows.push(i);
     if (lows.length) { tA = times[lows[0]]; tB = times[lows.at(-1)]; how = `${lows.length} rep${lows.length > 1 ? "s" : ""} found`; }
   } else {
     // feet-off-floor runs: the biggest one is the jump
-    const loY = sims.map(s => Math.max(s.pts[LM.L_ANK].y, s.pts[LM.R_ANK].y));
+    const loY = sims.map(s => footLowY(s.pts));
     const up = loY.map(y => (med(loY) - y) / bodyPx);           // body-lengths above the floor
     const runs = [];
     for (let i = 0; i < n; i++) {
@@ -275,7 +443,7 @@ function findWindow(sims, mode, dur) {
     }
     const best = runs.length ? runs.map(r => ({ ...r, peak: Math.max(...up.slice(r.a, r.b + 1)) }))
                                     .sort((x, y) => y.peak - x.peak)[0] : null;
-    if (best && best.peak > 0.12) { tA = times[best.a]; tB = times[best.b]; how = "flight detected"; }   // ≈ 17 cm: a real jump, not jitter
+    if (best && best.peak > 0.12) { tA = times[best.a]; tB = times[best.b]; how = "feet-off-floor run"; }   // ≈ 17 cm: real height, not jitter
   }
 
   if (tA === null) {
@@ -316,37 +484,59 @@ function findWindow(sims, mode, dur) {
 async function sampleVideo(fpsReq, mode, doTrim) {
   const v = srcVideo;
   await new Promise(r => v.readyState >= 1 ? r() : waitEvent(v, "loadedmetadata"));
-  const dur = Math.min(v.duration, 30);
+  const dur = Math.min(v.duration, MAX_CLIP);
+  const truncated = Math.max(0, v.duration - MAX_CLIP);
   if (!detectedFps) detectedFps = await probeSourceFps();
   const srcFps = detectedFps;
   const capped = !!srcFps && fpsReq > srcFps * 1.05;
 
-  let from = 0, to = dur, trim = null;
-  if (doTrim && dur > 4) {
-    const scanFps = Math.min(12, srcFps || 12);
-    const coarse = await collectSamples({ fps: scanFps, from: 0, to: dur, label: "Scanning for the rep…" });
-    const w = coarse.length > 8 ? findWindow(coarse, mode, dur) : null;
+  /* The requested rate becomes a stride over the frames the decoder presents:
+     sampling faster than the file's own rate would only run the model twice on
+     one frame, so 120 fps on a 30 fps clip means "every frame". */
+  const base = srcFps || 30;
+  let stride = Math.max(1, Math.round(base / fpsReq));
+  let rate = base / stride;
+  if (dur * rate > MAX_SAMPLES) { stride = Math.max(1, Math.ceil(dur * base / MAX_SAMPLES)); rate = base / stride; }
+
+  /* Sampling is now one frame at a time, so the time it needs depends on the
+     machine, not the clip length: ~20 ms/frame on a GPU, ~150 ms on a CPU. This is
+     the anti-hang guard — the 30-minute stall we are eliminating. It is deliberately
+     tighter than "worst case ever": if the first 12% of the pass already projects
+     past the budget, we stop now and say so, because grinding on is what looks like
+     a crash. Lowering the sample rate is the user's lever from there. */
+  const budgetMs = Math.min(300000, Math.max(45000, dur * 4000));
+  const wall0 = performance.now();
+  const all = await collectSamples({ stride, from: 0, to: dur, label: "Tracking pose…", budgetMs });
+  if (cancelRequested) return [];
+
+  /* One forward playthrough gives us both the frames and the map of where the rep
+     is, so dead time is cut by choosing which frames to score — no second pass and
+     no second trip through the decoder. The pre-roll and tail the window keeps are
+     what the floor line and standing baseline are calibrated from. */
+  let out = all, trim = null;
+  if (doTrim && dur > 4 && all.length > 8 && !budgetHit) {
+    const w = findWindow(all, mode, dur);
     if (w) {
-      from = w.from; to = w.to;
-      trim = { from, to, trimmed: dur - (to - from), how: w.how, scanFps };
+      const kept = all.filter(s => s.t >= w.from && s.t <= w.to);
+      if (kept.length > 8) {
+        out = kept;
+        trim = { from: w.from, to: w.to, trimmed: dur - (w.to - w.from), how: w.how, rate };
+      }
     }
   }
 
-  let fps = srcFps ? Math.min(fpsReq, srcFps * 1.05) : fpsReq;
-  if ((to - from) * fps > MAX_SAMPLES) fps = Math.max(10, MAX_SAMPLES / (to - from));
-
-  const out = await collectSamples({ fps, from, to, label: "Tracking pose…" });
   const realFps = out.length > 1 ? (out.length - 1) / (out.at(-1).t - out[0].t) : 0;
   samplesInfo = {
-    requested: fpsReq, source: srcFps, capped,
-    effective: realFps ? Math.round(realFps) : 0, frames: out.length, trim
+    requested: fpsReq, source: srcFps, capped, budgetHit, truncated,
+    effective: realFps ? Math.round(realFps) : 0,
+    frames: out.length, scanned: all.length, trim
   };
   return out;
 }
 
 const trimMetrics = () => samplesInfo?.trim ? [[
   "Clip window", `${samplesInfo.trim.from.toFixed(2)}–${samplesInfo.trim.to.toFixed(2)} s`,
-  `cut ${samplesInfo.trim.trimmed.toFixed(1)} s of dead time · ${samplesInfo.trim.how} · scanned at ${samplesInfo.trim.scanFps} fps`
+  `cut ${samplesInfo.trim.trimmed.toFixed(1)} s of dead time · ${samplesInfo.trim.how} · analyzed at ${samplesInfo.trim.rate.toFixed(0)} fps`
 ]] : [];
 
 function toPixels(lm, v) {
@@ -358,6 +548,22 @@ function toPixels(lm, v) {
 ========================================================= */
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, v: Math.min(a.v, b.v) });
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/* The lowest visible point of either foot. This matters more than it looks: the
+   ankle is a poor floor proxy, because driving up onto the toes lifts the ankle
+   roughly 10 cm while the foot is still planted. Timing flight from the ankle then
+   starts takeoff early and ends landing late — a real clip measured a 1611 ms
+   "flight" for a body that only rose about half a metre, which no jump can do.
+   The heel and the toes are what actually leave the ground last and land first. */
+const FOOT_PTS = [LM.L_ANK, LM.R_ANK, LM.L_HEE, LM.R_HEE, LM.L_FOO, LM.R_FOO];
+function footLowY(pts) {
+  let y = -Infinity;
+  for (const i of FOOT_PTS) {
+    const p = pts[i];
+    if (p && p.v > 0.5 && p.y > y) y = p.y;
+  }
+  return Number.isFinite(y) ? y : Math.max(pts[LM.L_ANK].y, pts[LM.R_ANK].y);
+}
 function ang(a, b, c) { // angle at vertex b, degrees
   const v1x = a.x - b.x, v1y = a.y - b.y, v2x = c.x - b.x, v2y = c.y - b.y;
   const d = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) + 1e-9);
@@ -408,7 +614,7 @@ function analyzeJump(samples, cfg) {
   /* Floor line and standing baseline come from the QUIET frames (feet on the
      floor), not from a fixed opening slice — the window we analyze is now
      auto-trimmed to the rep, so the first 25% isn't guaranteed to be standing. */
-  const loYs = samples.map(s => Math.max(s.pts[LM.L_ANK].y, s.pts[LM.R_ANK].y));
+  const loYs = samples.map(s => footLowY(s.pts));
   const quiet = loYs.map((y, i) => Math.abs(y - med(loYs)) < 0.06 * ppm ? i : -1).filter(i => i >= 0);
   const stand = quiet.length >= 5 ? quiet
     : Array.from({ length: Math.max(5, Math.floor(n * 0.25)) }, (_, i) => i);
@@ -417,10 +623,8 @@ function analyzeJump(samples, cfg) {
   const hip = smooth(hipHm, 5);
   const base = med(stand.map(i => hip[i]));
 
-  const footUp = samples.map(s => {
-    const lo = Math.max(s.pts[LM.L_ANK].y, s.pts[LM.R_ANK].y);
-    return (floorY - lo) / ppm;
-  });
+  /* feet-off-floor signal: whole foot, not the ankle */
+  const footUp = samples.map(s => (floorY - footLowY(s.pts)) / ppm);
 
   // apex of hip
   let apex = 0; hip.forEach((h, i) => { if (h > hip[apex]) apex = i; });
@@ -443,12 +647,28 @@ function analyzeJump(samples, cfg) {
   /* slow-mo files are time-stretched: kT = real seconds per file second */
   const kT = cfg.timeScale || 1;
   const tFlight = Math.max(0, tLand - tTakeoff) * kT;
+  /* Is the flight reading trustworthy? A threshold on foot height is not enough on
+     its own: while walking, the feet clear 8 cm on every step, so the "airborne" run
+     can cover most of the clip — a real clip reported 1683 ms and then 7814 ms of
+     "flight" for a body that rose about half a metre. Flight time implies a height
+     (h = g·t²/8) that has to agree with how far the hips actually went. When the two
+     disagree, flight time is the liar — and since it drives height, velocity, power
+     and the explosiveness score, it must be rejected, not merely reported.
+     Also: at 3 fps a 0.3 s flight is one frame, so a low frame rate cannot time it. */
+  const hipRise = Math.max(0, hip[apex] - base);
+  const fpsEff = samples.length > 1 ? (samples.length - 1) / (samples.at(-1).t - samples[0].t) : 0;
+  const airborneFrac = footUp.filter(h => h > thr).length / n;
+  const hFromFlight = g * tFlight * tFlight / 8;
+  const agrees = hipRise > 0.02 && hFromFlight > hipRise * 0.45 && hFromFlight < hipRise * 2.2;
+  const flightValid = tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 12 && agrees;
   let jumpH, method;
-  if (tFlight >= 0.12 && tFlight <= 1.2) { jumpH = g * tFlight * tFlight / 8; method = "flight time (sub-frame interpolated)"; }
-  else { // fallback: hip rise from last pre-apex local min before explosive drive
-    let takeoff = apex; while (takeoff > 0 && hip[takeoff - 1] < hip[takeoff]) takeoff--;
-    jumpH = hip[apex] - hip[Math.max(0, takeoff - 1)]; method = "hip displacement (approx.)";
-  }
+  if (flightValid) { jumpH = g * tFlight * tFlight / 8; method = "flight time (sub-frame interpolated)"; }
+  else { /* Fallback: how far the hips rose above the STANDING baseline. Measuring from
+            the crouch bottom instead adds the whole countermovement depth to the
+            "jump height" — a real clip reported 43.8 in when the hips only rose 21 in
+            above standing. Approximate by nature: without flight we cannot know the
+            feet actually left the floor. */
+    jumpH = hipRise; method = "hip displacement (approx.)"; }
   const jumpCm = jumpH * 100;
 
   // crouch (deepest hip before apex)
@@ -494,9 +714,11 @@ function analyzeJump(samples, cfg) {
   const ankleRiseR = med(samples.slice(crouch, i1 + 1).map(s => (floorY - s.pts[LM.R_ANK].y) / ppm));
   const legSym = 100 - Math.min(100, Math.abs(ankleRiseL - ankleRiseR) / Math.max(0.05, Math.max(ankleRiseL, ankleRiseR)) * 100);
 
-  // physics
+  /* Physics. Never let an rejected flight time leak into velocity or power —
+     they scale with it, so one bad frame search turns into a 36 kW "athlete". */
   const mass = cfg.bodyweightKg + cfg.loadKg;
-  const v0 = g * tFlight / 2 || Math.sqrt(2 * g * jumpH);
+  const jumpSanity = jumpH > 0 && jumpH < 1.2;             // >1.2 m of CoM rise is not a jump
+  const v0 = flightValid && jumpSanity ? g * tFlight / 2 : Math.sqrt(2 * g * Math.max(0, Math.min(jumpH, 1.2)));
   const powerW = mass * g * v0;                  // mean propulsive power estimate
   const wattsPerKg = powerW / cfg.bodyweightKg;
   const rateRPE = jumpCm > 0 ? (cfg.loadKg > 0 ? "loaded" : "bodyweight") : "n/a";
@@ -528,13 +750,49 @@ function analyzeJump(samples, cfg) {
   let score = 0, wi = 0;
   for (const k in subs) { score += subs[k] * (weights[wi] ?? .1); wi++; }
 
+  /* ---------- is this measurement trustworthy at all? ───────────────────────
+     Without a flight phase the height is hip displacement only, which a zooming
+     or panning camera, an athlete stepping toward the lens, or feet cropped by the
+     bottom of the frame can inflate freely. A real run reported 43.8 in of jump
+     and an "S — Elite" grade while never detecting a flight phase. Angles still
+     measure fine, so the mechanics stay reported — but the score must not pretend
+     to be a verdict on explosiveness. */
+  const ankleVis = med(samples.map(s => Math.min(s.pts[LM.L_ANK].v ?? 1, s.pts[LM.R_ANK].v ?? 1)));
+  const riseMax = Math.max(...footUp);
+  /* Naming the real reason beats a generic "could not measure". */
+  const walking = airborneFrac > 0.45;
+  const whyNoFlight = flightValid ? "" :
+    fpsEff < 12 ? `only ${fpsEff.toFixed(0)} frames/s reached this clip, and a flight phase needs at least 12 to be timed at all` :
+    riseMax <= 0.02 ? "the tracked feet never rose above the floor line at all" :
+    riseMax <= thr ? `the feet rose at most ${(riseMax * 100).toFixed(1)} cm, under the ${(thr * 100).toFixed(1)} cm needed to count as airborne` :
+    walking ? `${(airborneFrac * 100).toFixed(0)}% of the analyzed frames read as airborne, which is walking, not flying — every step clears the threshold` :
+    !agrees ? `the feet read as off the floor for ${(tFlight * 1000).toFixed(0)} ms, which would be a ${showCm(hFromFlight * 100, 0)} jump, but the hips only rose ${showCm(hipRise * 100, 0)} — both cannot be true, so the timing is wrong` :
+    "the flight window was implausibly short";
+  /* The two causes worth being blunt about, because each has a different fix. */
+  const hint = !flightValid && walking ? " Fix: analyze a window that contains the jump itself rather than the walk-up, or turn off the parts where the athlete is strolling." :
+    !flightValid && tFlight > 1.2 && kT === 1
+      ? ` Fix: if this is slow-motion footage, set "Clip speed" to ${tFlight > 3 ? "\u215b" : "\u00bc"} — until you do, the app times the flight in the file's stretched seconds.` : "";
+  const heightTrusted = flightValid || (!walking && hipRise > 0.02 && hipRise <= 0.7);
+  const caveat = heightTrusted ? "" :
+    `Height could not be measured: no usable flight phase (${whyNoFlight}).` + hint +
+    (ankleVis < 0.5 ? ` The ankles were only ${(ankleVis * 100).toFixed(0)}% visible.` : "") +
+    ` The ${showIn(jumpCm)} figure is hip displacement only, which camera zoom, camera pan, or the athlete moving toward the lens inflates easily` +
+    ` — keep the camera still and framed so the feet stay inside the shot.` +
+    ` Angle and symmetry scores are still valid; the composite score is capped because explosiveness is unmeasured.`;
+  if (!heightTrusted) {
+    subs["Explosiveness / jump height"] = Math.min(subs["Explosiveness / jump height"], 40);
+    score = Math.min(score, 62);
+  }
+
   const rep = {
     mode: cfg.sport === "general" ? "Jump squat" : `Jump analysis (${cfg.sport})`,
-    score: Math.round(score), subs, method,
+    score: Math.round(score), subs, method, caveat,
     metrics: [
       ...trimMetrics(),
-      ["Vertical jump height", showIn(jumpCm), `${showCm(jumpCm)} · ${method}`],
-      ["Flight time", tFlight ? `${(tFlight * 1000).toFixed(0)} ms` : "not detected", samplesInfo ? `sampled at ${samplesInfo.effective} fps` : ""],
+      ["Vertical jump height", showIn(jumpCm), `${showCm(jumpCm)} · ${method}${heightTrusted ? "" : " · ⚠ unverified"}`],
+      ["Flight time", flightValid ? `${(tFlight * 1000).toFixed(0)} ms` : "not measured",
+        flightValid ? `sampled at ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`
+          : `not used — ${whyNoFlight}`],
       ["Countermovement depth", showIn(depthCm, 1), `${showCm(depthCm)} · ${parallaxOK ? "clear dip" : "⚠ shallow/no crouch"}`],
       ["Knee angle at bottom", `${knee.toFixed(0)}°`, knee > 130 ? "shallow" : knee >= 80 ? "good" : "deep"],
       ["Trunk lean @ takeoff", `${leanTakeoff.toFixed(0)}°`, ""],
@@ -555,8 +813,18 @@ function analyzeJump(samples, cfg) {
   };
 
   rep.perspective = jumpPerspective(jumpCm, cfg, bench, levelExp);
+  if (!heightTrusted) {
+    /* The benchmark comparisons are built from the height we just said we cannot
+       trust, so they would contradict the warning a line above them. */
+    rep.perspective = [
+      { tier: "warn", txt: caveat },
+      { tier: "info", txt: "Filming fix: lock the camera down (no zoom, no pan), stand far enough back that the feet stay clear of the bottom edge of the frame, and shoot a straight side view. Once the feet are visibly leaving the floor, flight time — and therefore height, velocity and power — become measurable." },
+      ...rep.perspective.filter(r => r.tier === "info" && /For the average person/.test(r.txt))
+    ];
+  }
   rep.feedback = jumpFeedback(subs, { knee, depthCm, leanTakeoff, headTilt, stanceCm, shW,
-    armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport });
+    armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport,
+    heightTrusted });
   return rep;
 }
 
@@ -617,8 +885,10 @@ function jumpFeedback(s, m) {
   // symmetry
   if (m.legSym < 80) add("warn", "Symmetry", `Legs pushed unevenly (${m.legSym.toFixed(0)}% symmetry). With single-camera video the near leg reads higher, so re-test from the other side before worrying — but if it repeats, add split squats and single-leg calf raises; takeoff asymmetry is a top predictor of landing injuries in ${m.cfg_sport === "general" ? "sport" : m.cfg_sport}.`);
 
-  // height context by level
-  if (m.jumpCm < m.levelExp * 0.7) add("info", "Programming", `To move from ${showIn(m.jumpCm, 1)} toward ${showIn(m.levelExp, 1)}+ as a ${m.cfg.level} athlete: 2×/week plyos (pogo hops 3×20, drop jumps 4×5), jump squats 4×5 at 0–30% bodyweight load, and heavy trap-bar or back squats 4×5 @ 80–85%. Expect +1–2.5 in (3–6 cm) in 8 weeks.`);
+  // height context by level — only when the height is actually trustworthy
+  if (!m.heightTrusted) {
+    add("info", "Programming", `Height here is hip displacement only and could not be verified (no flight phase), so it is not used for these cues — the angle-based feedback above still stands. Re-shoot with the camera locked off and the feet well inside the frame and this becomes a real number.`);
+  } else if (m.jumpCm < m.levelExp * 0.7) add("info", "Programming", `To move from ${showIn(m.jumpCm, 1)} toward ${showIn(m.levelExp, 1)}+ as a ${m.cfg.level} athlete: 2×/week plyos (pogo hops 3×20, drop jumps 4×5), jump squats 4×5 at 0–30% bodyweight load, and heavy trap-bar or back squats 4×5 @ 80–85%. Expect +1–2.5 in (3–6 cm) in 8 weeks.`);
   else if (m.jumpCm >= m.levelExp) add("good", "Programming", `You're hitting ${m.cfg.level}-level height (${showIn(m.jumpCm, 1)}). To keep climbing, train contrast sets: heavy squat 3×3 @85% → rest 20 s → max jump 5×1, 2×/week. Track W/kg — it's the metric that keeps improving after height plateaus.`);
 
   if (m.cfg_sport === "weightlifting" || m.cfg.sport === "weightlifting") add("info", "Sport carryover", `For lifting: this same triple-extension pattern IS your clean/snatch second pull. Keep loads in the 30–60% 1RM jump-squat range for velocity, 0–30% for pure jump height.`);
@@ -853,8 +1123,31 @@ $("exportBtn").onclick = () => {
    MAIN
 ========================================================= */
 let lastCfg = null;
+let running = false;
+
+$("cancelBtn").onclick = () => {
+  cancelRequested = true;
+  status("Cancelling after the current frame…", true);
+};
+
+/* Read-only debug hook — also what the repo's browser tests read. The module's own
+   bindings are private by design; this exposes just enough to check what a report
+   was actually built from. */
+window.__jl = {
+  get samples() { return samples; },
+  get samplesInfo() { return samplesInfo; },
+  get delegate() { return delegateInUse; },
+  get detectedFps() { return detectedFps; },
+  get video() { return srcVideo; },
+  findWindow, bodyScale
+};
 
 $("analyzeBtn").onclick = async () => {
+  if (running) return;              // two passes interleaving random seeks wreck both
+  running = true;
+  cancelRequested = false;
+  $("analyzeBtn").disabled = true;
+  $("cancelBtn").classList.remove("hidden");
   try {
     $("results").classList.add("hidden");
     status("Analyzing…");
@@ -871,20 +1164,39 @@ $("analyzeBtn").onclick = async () => {
       timeScale: 1 / (+($("clipSpeed").value) || 1)   // real seconds per file second
     };
     samples = await sampleVideo(+$("fpsSel").value, activeTab === "pushup" ? "pushup" : "jump", $("trimChk").checked);
-    if (!samples.length) throw "No person detected in the video. Use a clip where the whole body is visible and reasonably large in frame.";
+    if (!samples.length) throw cancelRequested
+      ? "Cancelled — nothing to report."
+      : "No person detected in the video. Use a clip where the whole body is visible and reasonably large in frame.";
 
     lastReport = activeTab === "pushup" ? analyzePushUp(samples, cfg) : analyzeJump(samples, { ...cfg, view: cfg.view });
     renderReport(lastReport);
     status(`Done. Analyzed ${samples.length} poses at ~${samplesInfo.effective} fps` +
       (samplesInfo.source ? ` (source: ${samplesInfo.source} fps)` : "") +
       (samplesInfo.capped ? ` — your ${samplesInfo.requested} fps choice was capped at the file's own frame rate.` : "") +
+      (!samplesInfo.capped && samplesInfo.source && samplesInfo.effective && samplesInfo.effective < samplesInfo.source * 0.9
+        ? ` — ${samplesInfo.effective} of the file's ${samplesInfo.source} frames per second were analyzed: this machine could not track every frame inside the time budget.` : "") +
       (samplesInfo.trim ? ` Cut ${samplesInfo.trim.trimmed.toFixed(1)} s of dead time (${samplesInfo.trim.how}); playing that window only.` : "") +
+      (samplesInfo.budgetHit ? ` ⚠ PARTIAL RESULT: the time budget ran out, so these numbers come only from the frames it reached.` : "") +
+      (samplesInfo.truncated > 0.5 ? ` ⚠ Only the first ${MAX_CLIP} s of this ${Math.round(samplesInfo.truncated + MAX_CLIP)} s clip was sampled — re-cut the file around the rep to analyze the rest.` : "") +
       " Scrub the video to see the tracked skeleton overlay.");
     if (samplesInfo.trim) { srcVideo.currentTime = samplesInfo.trim.from; srcVideo.play().catch(() => {}); }
     else srcVideo.play().catch(() => {});
   } catch (e) {
-    status(typeof e === "string" ? e : "Analysis failed: " + e.message + " (try reloading the page if the model failed to download)", true);
+    const msg = typeof e === "string" ? e : (e && e.message) || String(e);
+    if (/Packet timestamp|Graph has errors|CalculatorGraph|InputStreamHandler/i.test(msg)) {
+      // The WASM graph is poisoned after this error; rebuild it before the next try.
+      try { landmarker?.close?.(); } catch (ignored) { /* already dead */ }
+      landmarker = null;
+      status("Pose model hit an internal graph error and was reset — press ▶ Analyze to retry. If it repeats, shorten the clip or untick ✂ Auto-trim.", true);
+    } else {
+      status(msg + (typeof e === "string" ? "" : " (try reloading the page if the model failed to download)"), true);
+    }
     console.error(e);
+  } finally {
+    running = false;
+    cancelRequested = false;
+    $("analyzeBtn").disabled = !srcVideo.src;
+    $("cancelBtn").classList.add("hidden");
   }
 };
 

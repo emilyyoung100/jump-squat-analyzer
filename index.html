@@ -87,6 +87,7 @@
     </div>
     <div class="run-row">
       <button id="analyzeBtn" class="btn primary" disabled>▶ Analyze</button>
+      <button id="cancelBtn" class="btn danger hidden">✕ Cancel</button>
       <label class="fps">Sample rate
         <select id="fpsSel">
           <option value="15">15 fps (fast, long clips)</option>
@@ -110,10 +111,10 @@
       <span class="fpsinfo">Slow-motion files are already time-stretched — tell the app, or flight time (and jump height) is measured in the wrong seconds.</span>
     </div>
     <div class="run-row">
-      <label class="fps"><input type="checkbox" id="trimChk" class="chk"> ✂ Auto-trim dead time</label>
-      <span class="fpsinfo">Scans the whole clip first at a low rate, finds takeoff (or the push-up reps) and analyzes only that window — plus ~1.2 s of standing before it and 0.6 s after, which is what the floor line, the standing baseline and the start of the countermovement are calibrated from. Playback loops the trimmed window.</span>
+      <label class="fps"><input type="checkbox" id="trimChk" class="chk" checked> ✂ Auto-trim dead time</label>
+      <span class="fpsinfo">The app plays your clip once and tracks every frame, then scores only the rep it found — takeoff, or the push-up reps — plus ~1.2 s of standing before it and 0.6 s after, which is what the floor line, the standing baseline and the start of the countermovement are calibrated from. Playback then loops that window, so you are not watching dead air. Untick to score the whole file.</span>
     </div>
-    <p class="note">⏱ The app reads your file's <b>real</b> frame rate and caps sampling at it — a clip shot at 30 fps only contains 30 frames per second, so 120 fps can't invent detail the camera never recorded. For genuine 120 fps detail, shoot in your phone's <b>slow-motion (120 fps)</b> mode; the readout above will confirm what it found.</p>
+    <p class="note">⏱ Sampling works by <b>playing the clip forward</b> and reading the frames the decoder presents, so analysis takes about as long as the clip itself. It caps sampling at your file's <b>real</b> frame rate — a clip shot at 30 fps only contains 30 frames per second, so 120 fps can't invent detail the camera never recorded. For genuine 120 fps detail, shoot in your phone's <b>slow-motion (120 fps)</b> mode; the readout above confirms what it found.</p>
     <p id="statusMsg" class="note"></p>
   </section>
 
@@ -195,14 +196,14 @@
       elite volleyball and basketball verticals ~80–90 cm, general population ~25–35 cm. They are population
       reference ranges, <b>not</b> your personal baseline and not a validated normative database.</p>
 
-      <p><b>5b. Auto-trim (✂).</b> Long clips are mostly standing around, which wastes the pose
-      budget on nothing. The app first scans the whole file at 12 fps, locates the rep — feet-off-floor
-      runs for jumps, elbow minima for push-ups, joint motion energy as a fallback — and then analyzes
-      only that window, plus 1.2 s of standing before it and 0.6 s after (those frames are what the
-      floor line and standing baseline are calibrated from, so they are not dead time). The exact window
-      used is shown in the results and the export, and playback loops just that window. With several
-      attempts in one clip it keeps the highest flight only; with no clear activity contrast it trims
-      nothing rather than guessing.</p>
+      <p><b>5b. Auto-trim (✂).</b> Most of a training clip is standing around, so the app plays the file
+      once, tracks every frame it can, and then scores only the part where the rep actually is —
+      feet-off-floor runs for jumps, elbow minima for push-ups, joint motion energy as a fallback.
+      The window keeps 1.2 s of standing before the rep and 0.6 s after: those frames are what the floor
+      line, the standing baseline and the start of the countermovement are calibrated from, so they are
+      not dead time and are not cut away. The exact window used is shown in the results and the export,
+      and playback loops just that window. With several attempts in one clip it keeps the highest flight
+      only; with no clear activity contrast it trims nothing rather than guessing.</p>
 
       <p class="note">⚠️ <b>Honest limitations.</b> This is single-camera 2-D estimation, so it cannot see
       front-to-depth motion: toe-out angle, elbow flare and true bar/hip path are all guesses from one viewpoint,
@@ -242,6 +243,7 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
+  <span class="build">build 44bb873 · inputs lb &amp; ft/in · outputs in &amp; mph · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
 <script type="module" src="app.js"></script>

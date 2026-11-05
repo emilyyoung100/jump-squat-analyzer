@@ -68,6 +68,7 @@ video{width:100%;max-height:420px;background:#000;border-radius:10px;border:1px 
 .persp.comp{border-color:var(--acc);color:var(--acc)}
 .persp.level{border-color:var(--acc2);color:var(--acc2)}
 .persp.near,.persp.develop{border-color:var(--warn);color:var(--warn)}
+.persp.warn{border-color:var(--bad);color:var(--bad);font-weight:600}
 .persp.info{border-color:var(--line)}
 .fb{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;font-size:.92rem;line-height:1.55}
 .fbh{margin-bottom:4px}
@@ -78,4 +79,5 @@ video{width:100%;max-height:420px;background:#000;border-radius:10px;border:1px 
 .fb.info{border-left:4px solid var(--acc2)}
 .guide li{margin-bottom:10px;line-height:1.55;color:var(--txt)}
 footer{border-top:1px solid var(--line);color:var(--dim);font-size:.8rem;padding:18px 28px;text-align:center}
+.build{display:block;margin-top:8px;opacity:.65;font-size:.75rem;letter-spacing:.3px}
 @media(max-width:640px){.sub{grid-template-columns:1fr;gap:4px}}
