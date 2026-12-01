@@ -2184,9 +2184,11 @@ function renderReport(rep) {
 }
 
 /* skeleton overlay synced to playback */
-function paintSkeleton(ctx, p) {
+function paintSkeleton(ctx, p, unit = 1) {
+  /* unit = video-pixels per on-screen pixel, so lines/dots keep the same
+     visible weight whether the clip is 4K wide or a downscaled portrait. */
   const pairs = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,11],[0,12],[0,7],[0,8]];
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 4 * unit;
   for (const [a, b] of pairs) {
     if (p[a].v < 0.3 || p[b].v < 0.3) continue;
     ctx.strokeStyle = (a+b) % 2 ? "#4ade80" : "#38bdf8";
@@ -2195,7 +2197,7 @@ function paintSkeleton(ctx, p) {
   for (const pt of p.slice(11)) {
     if (pt.v < 0.3) continue;
     ctx.fillStyle = "#fbbf24";
-    ctx.beginPath(); ctx.arc(pt.x, pt.y, 4, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, 5 * unit, 0, 7); ctx.fill();
   }
 }
 function nearestSample(t) {
@@ -2203,12 +2205,33 @@ function nearestSample(t) {
   for (const s of samples) if (Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
   return best;
 }
+/* The canvas covers the whole video ELEMENT, but object-fit:contain draws the
+   picture inside a smaller, centered rectangle (letterboxed). Painting in raw
+   video pixels stretched to the element put the skeleton off the athlete —
+   wildly so on portrait phone clips. Map video pixels → the contain rect. */
+function videoContentRect() {
+  const vw = srcVideo.videoWidth, vh = srcVideo.videoHeight;
+  const ew = srcVideo.clientWidth, eh = srcVideo.clientHeight;
+  if (!vw || !vh || !ew || !eh) return null;
+  const s = Math.min(ew / vw, eh / vh);
+  const w = vw * s, h = vh * s;
+  return { x: (ew - w) / 2, y: (eh - h) / 2, w, h, s };
+}
 function drawOverlayAt(t) {
   if (!samples.length || !srcVideo.videoWidth) return;
-  if (overlay.width !== srcVideo.videoWidth) { overlay.width = srcVideo.videoWidth; overlay.height = srcVideo.videoHeight; }
+  const rect = videoContentRect();
+  if (!rect) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(srcVideo.clientWidth * dpr), h = Math.round(srcVideo.clientHeight * dpr);
+  if (overlay.width !== w || overlay.height !== h) { overlay.width = w; overlay.height = h; }
+  octx.setTransform(1, 0, 0, 1, 0, 0);
   octx.clearRect(0, 0, overlay.width, overlay.height);
-  paintSkeleton(octx, nearestSample(t).pts);
+  octx.setTransform(dpr * rect.s, 0, 0, dpr * rect.s, dpr * rect.x, dpr * rect.y);
+  paintSkeleton(octx, nearestSample(t).pts, 1 / rect.s);
 }
+/* keep the mapping honest when the window/layout changes */
+window.addEventListener("resize", () => { if (samples.length) drawOverlayAt(srcVideo.currentTime); });
+new ResizeObserver(() => { if (samples.length) drawOverlayAt(srcVideo.currentTime); }).observe(srcVideo);
 srcVideo.addEventListener("timeupdate", () => {
   const w = samplesInfo?.trim;
   // play just the analyzed window: wrap around at its end, never yank a paused scrub
@@ -2357,7 +2380,11 @@ $("clipBtn").onclick = async () => {
       ec.setTransform(1, 0, 0, 1, 0, 0);
     } else {
       ec.drawImage(srcVideo, 0, 0, W, H);
-      paintSkeleton(ec, nearestSample(t).pts);
+      /* same coordinate-space care as the crop branch: landmarks are source
+         pixels; the export canvas may be a different size. */
+      ec.setTransform(W / srcVideo.videoWidth, 0, 0, H / srcVideo.videoHeight, 0, 0);
+      paintSkeleton(ec, nearestSample(t).pts, srcVideo.videoWidth / W);
+      ec.setTransform(1, 0, 0, 1, 0, 0);
     }
     drawHud(t);
   };
