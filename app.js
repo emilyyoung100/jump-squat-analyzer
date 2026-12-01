@@ -2563,12 +2563,82 @@ const loadPdfLib = () => loadPdfLib.p ??= new Promise((res, rej) => {
   document.head.appendChild(s);
 });
 
+/* ── Snapshot frames for the PDF ───────────────────────────────────────────
+   Each feedback cue carries the clip time (f.t) it was judged at. For the
+   report we pause on that exact frame, blit the decoded picture plus the
+   interpolated skeleton onto an offscreen canvas, and hand jsPDF a JPEG.
+   The seek borrows the exporter's playhead lock (clipRecording) so the
+   trim-loop and overlay repaints cannot yank the playhead mid-shot. */
+async function captureReportSnapshots(feedback) {
+  const map = new Map();
+  const v = srcVideo;
+  if (!v.videoWidth || !samples.length) return map;
+  const prio = { bad: 0, warn: 1, ok: 2, good: 3, info: 4 };
+  const dur = isFinite(v.duration) ? v.duration : Infinity;
+  const cands = feedback
+    .filter(f => Number.isFinite(f.t) && f.t >= 0 && f.t <= dur)
+    .sort((a, b) => (prio[a.level] ?? 9) - (prio[b.level] ?? 9));
+  const picks = [];
+  for (const f of cands) {
+    if (picks.length >= 5) break;                                // keep the PDF svelte
+    if (picks.some(p => Math.abs(p.t - f.t) < 0.12)) continue;  // same moment twice
+    picks.push(f);
+  }
+  picks.sort((a, b) => a.t - b.t);                              // seek forward, cheap seeks
+  if (!picks.length) return map;
+
+  const wasPaused = v.paused, prevT = v.currentTime;
+  clipRecording = true;
+  v.pause();
+  try {
+    for (const [n, f] of picks.entries()) {
+      status(`Capturing coaching snapshots for the PDF… ${n + 1}/${picks.length}`);
+      const t = Math.max(0, Math.min(dur - 0.001, f.t));
+      try {
+        if (Math.abs(v.currentTime - t) > 0.004) {
+          const seeked = waitEvent(v, "seeked");
+          v.currentTime = t;
+          await withTimeout(seeked, 8000, "Snapshot seek");
+        }
+      } catch { continue; }                       // this frame never arrived — skip it
+      const vw = v.videoWidth, vh = v.videoHeight;
+      if (!vw || !vh) continue;
+      const s = Math.min(1, 960 / vw);            // cap width so the PDF stays small
+      const c = document.createElement("canvas");
+      c.width = Math.round(vw * s); c.height = Math.round(vh * s);
+      const cx = c.getContext("2d");
+      try { cx.drawImage(v, 0, 0, c.width, c.height); } catch { continue; }
+      const pts = lerpLandmarks(t);
+      if (pts) { cx.setTransform(s, 0, 0, s, 0, 0); paintSkeleton(cx, pts, 1 / s); cx.setTransform(1, 0, 0, 1, 0, 0); }
+      map.set(f, { url: c.toDataURL("image/jpeg", 0.82), w: c.width, h: c.height, t });
+    }
+  } finally {
+    clipRecording = false;
+    try { v.currentTime = prevT; } catch { /* best effort */ }
+    if (!wasPaused) v.play().catch(() => {});
+    status("Building PDF report…");
+  }
+  return map;
+}
+
 $("pdfBtn").onclick = async () => {
   if (!lastReport || pdfBusy) return;
   pdfBusy = true; $("pdfBtn").disabled = true;
   try {
     status("Building PDF report…");
     const JsPDF = await loadPdfLib();
+    const snaps = await captureReportSnapshots(lastReport.feedback || []);
+    /* If no cue carried a clip time, fall back to the rep moments themselves
+       so every report gets at least one picture of the actual movement. */
+    let keyFrames = new Map();
+    if (!snaps.size) {
+      const reps = Array.isArray(lastReport.reps) ? lastReport.reps : [];
+      let kt = reps.filter(x => Number.isFinite(+x.t)).slice(0, 3)
+        .map((x, k) => ({ level: "info", area: `Reference frame ${k + 1}`, t: +x.t }));
+      if (!kt.length && samplesInfo?.trim)
+        kt = [{ level: "info", area: "Reference frame", t: (samplesInfo.trim.from + samplesInfo.trim.to) / 2 }];
+      keyFrames = await captureReportSnapshots(kt);
+    }
     const doc = new JsPDF({ unit: "mm", format: "a4" });
     const W = 210, H = 297, M = 14, r = lastReport;
     const ink = [30, 41, 59], body = [51, 65, 85], sub = [100, 116, 139];
@@ -2681,22 +2751,54 @@ $("pdfBtn").onclick = async () => {
     }
     y += 3;
 
-    /* coaching feedback */
+    /* Coaching feedback — each cue that has a snapshot is shown WITH the frame
+       it was judged on (picture + skeleton), text flowing beside it. */
+    const placeItem = (f, img) => {
+      const title = f.area + (Number.isFinite(f.t) ? `  @ ${f.t.toFixed(2)} s` : "");
+      const badge = iy => {
+        setFill(lvCol[f.level] || lvCol.info);
+        doc.roundedRect(M, iy, 16, 4.6, 2, 2, "F");
+        doc.setTextColor(255, 255, 255); doc.setFont("helvetica", "bold"); doc.setFontSize(7.2);
+        doc.text(f.level.toUpperCase(), M + 8, iy + 3.2, { align: "center" });
+        setText(ink); doc.setFont("helvetica", "bold"); doc.setFontSize(9.2);
+        doc.text(pdfSafe(title), M + 20, iy + 3.5);
+      };
+      if (img) {
+        /* fit the frame inside a 92 x 60 mm box, text takes the rest of the line */
+        const ar = img.w / img.h;
+        let iw = Math.min(92, 60 * ar), ih = iw / ar;
+        if (ih > 60) { ih = 60; iw = ih * ar; }
+        const tw = Math.max(45, W - 2 * M - iw - 5);
+        const L2 = wrap(f.tip || "", tw);
+        const ph = 6.4 + Math.max(ih, L2.length * 3.6) + 4.0;
+        need(ph + 2);
+        badge(y);
+        y += 6.4;
+        doc.addImage(img.url, "JPEG", M, y, iw, ih);
+        doc.setDrawColor(203, 213, 225); doc.setLineWidth(0.3); doc.rect(M, y, iw, ih);
+        doc.setFont("helvetica", "normal"); doc.setFontSize(8.7); setText(body);
+        doc.text(L2, M + iw + 5, y + 2.8);
+        y += Math.max(ih, L2.length * 3.6) + 3.4;
+      } else {
+        const L = wrap(f.tip || "", W - 2 * M);
+        const ph = 6.4 + L.length * 3.6 + 2.6;
+        need(ph);
+        badge(y);
+        y += 6.4;
+        doc.setFont("helvetica", "normal"); doc.setFontSize(8.7); setText(body);
+        doc.text(L, M, y + 2.8);
+        y += L.length * 3.6 + 3.4;
+      }
+    };
     section("Coaching feedback");
-    for (const f of r.feedback) {
-      const L = wrap(f.tip, W - 2 * M);
-      const ph = 6.4 + L.length * 3.6 + 2.6;
-      need(ph);
-      setFill(lvCol[f.level] || lvCol.info);
-      doc.roundedRect(M, y, 16, 4.6, 2, 2, "F");
-      doc.setTextColor(255, 255, 255); doc.setFont("helvetica", "bold"); doc.setFontSize(7.2);
-      doc.text(f.level.toUpperCase(), M + 8, y + 3.2, { align: "center" });
-      setText(ink); doc.setFontSize(9.2);
-      doc.text(pdfSafe(f.area), M + 20, y + 3.5);
-      y += 6.4;
-      doc.setFont("helvetica", "normal"); doc.setFontSize(8.7); setText(body);
-      doc.text(L, M, y + 2.8);
-      y += L.length * 3.6 + 3.4;
+    for (const f of r.feedback) placeItem(f, snaps.get(f));
+    if (keyFrames.size) {
+      section("Key frames from your clip");
+      doc.setFontSize(8.6); setText(sub);
+      const cap = wrap("Frames from your clip at the analyzed moments, with the tracked joints overlaid.", W - 2 * M);
+      need(cap.length * 3.6 + 8);
+      doc.text(cap, M, y + 2.8); y += cap.length * 3.6 + 2.5;
+      for (const [f, img] of keyFrames) placeItem(f, img);
     }
 
     /* footer on every page + save */
