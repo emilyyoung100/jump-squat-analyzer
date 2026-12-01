@@ -23,11 +23,11 @@ input[type=number],select{background:var(--panel2);border:1px solid var(--line);
 input[type=number]:focus,select:focus{outline:none;border-color:var(--acc2)}
 .note{color:var(--dim);font-size:.85rem;line-height:1.5}
 .capture-row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-video{width:100%;max-height:420px;background:#000;border-radius:10px;border:1px solid var(--line)}
+video{width:100%;height:100%;background:#000;border-radius:10px;border:1px solid var(--line);display:block}
 #camWrap video{max-height:320px}
+#videoWrap{position:relative;margin-inline:auto;max-width:100%}
 #camWrap{margin-top:10px}
-#videoWrap{position:relative}
-#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;max-height:420px}
+#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .capture{display:flex;flex-direction:column;gap:12px;position:relative}
 .btn{border:none;border-radius:10px;padding:11px 22px;font-weight:700;cursor:pointer;font-size:.95rem}
 .btn.primary{background:var(--acc);color:#04140a}

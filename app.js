@@ -2183,6 +2183,27 @@ function renderReport(rep) {
   $("results").scrollIntoView({ behavior: "smooth" });
 }
 
+/* ── Player sizing: no browser letterbox math at all ─────────────────────────
+   object-fit: contain is UA-computed, and its cropping/zooming of rotated
+   phone video is flaky across browsers. Since we know the video's exact
+   aspect ratio, size the wrapper to it directly: the element box then IS the
+   picture — impossible to crop or zoom, and the overlay maps 1:1. */
+function fitPlayer() {
+  const v = srcVideo, wrap = $("videoWrap");
+  if (!v.videoWidth || !v.videoHeight) return;
+  const ratio = v.videoWidth / v.videoHeight;
+  const avail = wrap.parentElement ? wrap.parentElement.clientWidth - 44 : 960;   // minus panel padding
+  const maxH = Math.min(520, Math.max(320, window.innerHeight * 0.55));
+  wrap.style.width = Math.max(220, Math.min(avail, maxH * ratio)) + "px";
+  wrap.style.aspectRatio = v.videoWidth + " / " + v.videoHeight;
+}
+srcVideo.addEventListener("loadedmetadata", fitPlayer);
+window.addEventListener("resize", () => {
+  fitPlayer();
+  if (samples.length) drawOverlayAt(srcVideo.currentTime);
+});
+new ResizeObserver(() => fitPlayer()).observe(srcVideo);
+
 /* skeleton overlay synced to playback */
 function paintSkeleton(ctx, p, unit = 1) {
   /* unit = video-pixels per on-screen pixel, so lines/dots keep the same
