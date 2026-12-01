@@ -1,0 +1,1 @@
+Skip the Jekyll pipeline: this site is static by design, and it makes deploys (including the vendored 32 MB ffmpeg.wasm engine) copy through unchanged and fast.
