@@ -128,7 +128,10 @@ async function getFFmpeg() {
   const { FFmpeg } = await import("./vendor/ffmpeg/index.js");
   const ff = new FFmpeg();
   ff.on("log", ({ message }) => console.debug("[ffmpeg]", message));
-  await ff.load();
+  await ff.load({
+    coreURL: new URL("./vendor/ffmpeg/ffmpeg-core.js", location.href).href,
+    wasmURL: new URL("./vendor/ffmpeg/ffmpeg-core.wasm", location.href).href
+  });
   ff.loaded = true;
   ffmpegInstance = ff;
   return ff;
