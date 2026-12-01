@@ -54,6 +54,7 @@ video{width:100%;max-height:420px;background:#000;border-radius:10px;border:1px 
 .score-big{font-size:4.6rem;font-weight:900;color:var(--acc);line-height:1;min-width:120px;text-align:center}
 .grade{font-weight:800;font-size:1.15rem;margin-bottom:6px}
 .summary{color:var(--dim);font-size:.9rem}
+.subnote{color:var(--dim);font-size:.76rem;line-height:1.45;margin:.15rem 0 .55rem}
 .sub{display:grid;grid-template-columns:220px 1fr 40px;gap:12px;align-items:center;margin-bottom:8px;font-size:.9rem}
 .bar{height:10px;background:var(--panel2);border-radius:6px;overflow:hidden}
 .fill{height:100%;border-radius:6px}
@@ -81,3 +82,24 @@ video{width:100%;max-height:420px;background:#000;border-radius:10px;border:1px 
 footer{border-top:1px solid var(--line);color:var(--dim);font-size:.8rem;padding:18px 28px;text-align:center}
 .build{display:block;margin-top:8px;opacity:.65;font-size:.75rem;letter-spacing:.3px}
 @media(max-width:640px){.sub{grid-template-columns:1fr;gap:4px}}
+/* evidence seeking, priority cue, session history */
+.seekbtn{margin-left:8px;font-size:.74rem;background:var(--panel);color:var(--acc2);border:1px solid var(--line);border-radius:999px;padding:3px 10px;cursor:pointer;vertical-align:1px}
+.seekbtn:hover{border-color:var(--acc2);color:var(--txt)}
+.prio{margin-left:8px;font-size:.7rem;color:var(--bad);border:1px solid #7f1d1d;border-radius:999px;padding:2px 8px;vertical-align:1px}
+.histrow{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--line);font-size:.85rem}
+.histrow .hdate{color:var(--dim);min-width:130px}
+.histrow .hscore{font-weight:800;color:var(--acc2)}
+/* repetition breakdown table */
+.reprow{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:baseline;padding:7px 0;border-bottom:1px solid var(--line);font-size:.85rem}
+.repcell{color:var(--dim);font-variant-numeric:tabular-nums}
+.repok{color:var(--acc);font-size:.8rem}
+.repno{color:var(--bad);font-size:.8rem}
+/* per-component session diff */
+.subdiff{flex-basis:100%;display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:2px}
+.subd{font-size:.74rem;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 9px}
+.subd.up{color:var(--acc);border-color:#14532d}
+.subd.down{color:var(--bad);border-color:#7f1d1d}
+.hdelta-up{color:var(--acc);font-weight:700}
+.hdelta-down{color:var(--bad);font-weight:700}
+.hkey{color:var(--dim)}
+.hsetup{width:100%;color:var(--warn);font-size:.75rem}

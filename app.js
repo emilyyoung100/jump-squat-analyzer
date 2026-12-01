@@ -7,6 +7,8 @@ import { PoseLandmarker, FilesetResolver } from
 
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
+const APP_VERSION = "0.8.3 · 2026-11-28";               // bump when rules/thresholds change, so saved sessions stay comparable
 
 /* ---------- landmark indices ---------- */
 const LM = {
@@ -68,7 +70,12 @@ document.querySelectorAll(".tab").forEach(btn => {
     document.querySelector(".capture").classList.toggle("hidden", activeTab === "guide");
     if (activeTab === "sport") $("captureTitle").textContent = "Game footage (basketball / volleyball / soccer …)";
     else if (activeTab === "pushup") $("captureTitle").textContent = "Push-up video (side view, whole body)";
+    else if (activeTab === "squat") $("captureTitle").textContent = "Squat video — side view for depth & trunk, front view for knee tracking";
+    else if (activeTab === "burpee") $("captureTitle").textContent = "Burpee video (push-up + jump, side view, whole body)";
     else $("captureTitle").textContent = "Jump squat video";
+    $("pushupVariantRow").classList.toggle("hidden", activeTab !== "pushup");
+    $("burpeeVariantRow").classList.toggle("hidden", activeTab !== "burpee");
+    $("squatProtocolRow").classList.toggle("hidden", activeTab !== "squat");
     $("results").classList.toggle("hidden", !lastReport || activeTab === "guide");
   };
 });
@@ -105,6 +112,8 @@ $("fileInput").onchange = async e => {
   const f = e.target.files[0];
   if (!f) return;
   srcVideo.src = URL.createObjectURL(f);
+  videoName = f.name;
+  poseCache = null;
   srcVideo.classList.remove("hidden");
   $("analyzeBtn").disabled = false;
   $("fpsInfo").textContent = "reading frame rate…";
@@ -158,6 +167,8 @@ $("recBtn").onclick = () => {
   rec.onstop = () => {
     const blob = new Blob(chunks, { type: "video/webm" });
     srcVideo.src = URL.createObjectURL(blob);
+    videoName = "webcam-" + new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    poseCache = null;
     srcVideo.classList.remove("hidden");
     camStream?.getTracks().forEach(t => t.stop());
     $("camWrap").classList.add("hidden");
@@ -194,6 +205,17 @@ async function ensureModel() {
         runningMode: "VIDEO", numPoses: 1
       });
       delegateInUse = delegate;
+      /* Warm the GPU pipeline BEFORE anything is timed. The first inferences
+         compile shaders and can cost ~1 s each; those cold-start seconds were
+         landing inside the pace estimate of the anti-hang guard, so the very
+         first analysis always projected hopeless and stopped early — while
+         every re-run of the same clip finished fine. Three blank-frame
+         detections make the later timing honest. */
+      try {
+        const warm = document.createElement("canvas");
+        warm.width = warm.height = 320;
+        for (let i = 1; i <= 3; i++) landmarker.detectForVideo(warm, mpTs += 33);
+      } catch { /* warm-up failing is not fatal — the real pass will report itself */ }
       if (delegate === "CPU") status("Pose model is running on the CPU (no usable GPU) — expect slower analysis.", true);
       return;
     } catch (e) {
@@ -336,6 +358,11 @@ async function collectSamples({ stride = 1, from = 0, to, label = "Tracking pose
   const wallStart = performance.now();
   budgetHit = false;
   let n = 0, stalls = 0, tsBase = null, lastT = -1;
+  /* Per-frame paces, so the budget projection uses the machine's CURRENT speed
+     (median of the recent frames), not an average contaminated by model
+     warm-up, the opening seek, or a mid-pass stall. */
+  const frameDt = [];
+  let tTick = performance.now();
 
   await seekTo(from);
 
@@ -376,16 +403,25 @@ async function collectSamples({ stride = 1, from = 0, to, label = "Tracking pose
     if (t < from - 0.05) continue;                // the seek landed a little early
 
     const frac = (t - from) / span;
+    frameDt.push(performance.now() - tTick); tTick = performance.now();
     const eta = frac > 0.03 ? Math.max(0, Math.round(elapsed / frac * (1 - frac) / 1000)) : null;
     setProgress(frac, `${label} ${Math.round(100 * frac)}% · frame ${out.length} · ${Math.round(elapsed / 1000)}s${eta !== null ? ` · ~${eta}s left` : ""}`);
 
-    /* Fail fast, and say why: 12% of the way in we know the pace this machine is
-       keeping. Continuing at a pace that cannot finish is indistinguishable from a
-       frozen page, which is the failure we are trying to remove. */
-    if (frac > 0.12 && elapsed / frac > budgetMs) {
-      budgetHit = true;
-      status(`This machine is tracking about ${(1000 / (elapsed / n)).toFixed(0)} frames/s — the whole clip would need ${Math.round(elapsed / frac)}s, over the ${Math.round(budgetMs / 1000)}s limit. Stopped with ${out.length} frames analyzed; pick a lower sample rate to cover the clip in one pass.`, true);
-      break;
+    /* Fail fast, and say why — but judge the pace by the RECENT median frame
+       time, projected over the frames still to come. The old estimate averaged
+       the whole pass from frame one, which counted the model's cold-start and
+       the opening seek: the first analysis of a session always projected past
+       the budget and stopped half-finished, while re-runs of the same clip
+       sailed through. Warm-up is now paid before timing starts, and one early
+       slow frame can no longer sink a pass that is actually keeping pace. */
+    if (frac > 0.12 && frameDt.length > 15) {
+      const per = med(frameDt.slice(-40));
+      const proj = elapsed + per * Math.max(0, n / frac - n);
+      if (proj > budgetMs) {
+        budgetHit = true;
+        status(`This machine is currently tracking about ${(1000 / per).toFixed(0)} frames/s — the remaining ${(span - (t - from)).toFixed(1)} s of clip would need ~${Math.round(proj / 1000)}s, over the ${Math.round(budgetMs / 1000)}s limit. Stopped with ${out.length} frames analyzed; pick a lower sample rate to cover the clip in one pass.`, true);
+        break;
+      }
     }
 
     if (n++ % stride) continue;
@@ -430,8 +466,32 @@ function findWindow(sims, mode, dur) {
     const lows = [];
     for (let i = 1; i < n - 1; i++) if (el[i] < PUSHUP_BOTTOM_DEG && el[i] <= el[i - 1] && el[i] <= el[i + 1]) lows.push(i);
     if (lows.length) { tA = times[lows[0]]; tB = times[lows.at(-1)]; how = `${lows.length} rep${lows.length > 1 ? "s" : ""} found`; }
+  } else if (mode === "squat") {
+    /* A squat window is where the HIP DIPS, not where the feet leave the floor:
+       on a clip containing both a jump and squats, a flight-based window would
+       lock onto the jump and cut the actual squat set away. The standing frames
+       the padding below keeps are what the squat baseline calibrates from. */
+    const drops = smooth(sims.map(s => mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]).y), 3);
+    const standY = [...drops].sort((a, b) => a - b)[Math.floor(n * 0.15)];   // smallest dips = standing
+    let a = -1, b = -1, dips = 0;
+    for (let i = 0; i < n; i++)
+      if (drops[i] - standY > 0.09 * bodyPx) { if (a < 0) a = i; b = i; dips++; }
+    if (a >= 0) { tA = times[a]; tB = times[b]; how = `hip-dip activity (${dips} frames)`; }
+  } else if (mode === "burpee") {
+    /* The burpee window spans the first floor phase or flight to the last of either —
+       the whole chain, because the transitions ARE the exercise. */
+    const loYb = sims.map(s => footLowY(s.pts));
+    const floorYb = med(loYb);
+    const clearb = loYb.map(y => (floorYb - y) / bodyPx);
+    const tiltb = smooth(sims.map(s => {
+      const sh = mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), hp = mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]);
+      return Math.atan2(Math.abs(sh.x - hp.x), Math.max(1e-6, hp.y - sh.y)) * 180 / Math.PI;
+    }), 5);
+    let a = -1, b = -1, ev = 0;
+    for (let i = 0; i < n; i++)
+      if (tiltb[i] > 60 || clearb[i] > 0.05) { if (a < 0) a = i; b = i; ev++; }
+    if (a >= 0 && ev > 3) { tA = times[a]; tB = times[b]; how = `burpee chain (${ev} floor/air event frames)`; }
   } else {
-    // feet-off-floor runs: the biggest one is the jump
     const loY = sims.map(s => footLowY(s.pts));
     const up = loY.map(y => (med(loY) - y) / bodyPx);           // body-lengths above the floor
     const runs = [];
@@ -481,6 +541,26 @@ function findWindow(sims, mode, dur) {
   return { from, to, how };
 }
 
+/* Where does each exercise start and end? The torso answers it: the shoulder-mid →
+   hip-mid line points nearly straight up for standing work (jump squats, squats)
+   and lies flat for floor work (push-ups). Classify every frame with hysteresis
+   (the in-between angles of a walk-out or a drop-to-floor keep the previous
+   posture, so transitions don't fragment the clip), then group into runs of at
+   least a second. */
+function postureSegments(sims) {
+  const tilt = smooth(sims.map(s => {
+    const sh = mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), hp = mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]);
+    return Math.atan2(Math.abs(sh.x - hp.x), Math.max(1e-6, hp.y - sh.y)) * 180 / Math.PI;
+  }), 5);
+  const segs = [];
+  for (let i = 0; i < sims.length; i++) {
+    const p = tilt[i] < 40 ? "upright" : tilt[i] > 60 ? "floor" : segs.length ? segs.at(-1).pose : "upright";
+    if (!segs.length || segs.at(-1).pose !== p) segs.push({ pose: p, t0: sims[i].t, t1: sims[i].t });
+    else segs.at(-1).t1 = sims[i].t;
+  }
+  return segs.filter(g => g.t1 - g.t0 >= 1.0);
+}
+
 async function sampleVideo(fpsReq, mode, doTrim) {
   const v = srcVideo;
   await new Promise(r => v.readyState >= 1 ? r() : waitEvent(v, "loadedmetadata"));
@@ -513,14 +593,39 @@ async function sampleVideo(fpsReq, mode, doTrim) {
      is, so dead time is cut by choosing which frames to score — no second pass and
      no second trip through the decoder. The pre-roll and tail the window keeps are
      what the floor line and standing baseline are calibrated from. */
-  let out = all, trim = null;
-  if (doTrim && dur > 4 && all.length > 8 && !budgetHit) {
-    const w = findWindow(all, mode, dur);
-    if (w) {
-      const kept = all.filter(s => s.t >= w.from && s.t <= w.to);
-      if (kept.length > 8) {
+  /* EXERCISE SEGMENTATION first: if the clip contains BOTH standing work and
+     floor work, the tab's own posture survives and the other exercise is cut
+     away with its skipped time reported. Without this, the push-up tail of a
+     "jump squat then push-ups" clip is measured as if it were jump squats —
+     the walk-out reads as activity, the drop-to-floor feet read as a huge
+     fake flight — which is exactly why a whole-video grade came out lower
+     than the cut video's. Analysis now STOPS where the exercise stops. */
+  let out = all, trim = null, seg = null;
+  if (mode !== "burpee" && all.length > 20 && !budgetHit) {
+    const segs = postureSegments(all);
+    const want = mode === "pushup" ? "floor" : "upright";
+    const match = segs.filter(g => g.pose === want);
+    const other = segs.filter(g => g.pose !== want);
+    if (match.length && other.length) {
+      const best = match.reduce((x, y) => y.t1 - y.t0 > x.t1 - x.t0 ? y : x);   // the biggest set of THIS exercise
+      const t0 = Math.max(0, best.t0 - (mode === "pushup" ? 0.6 : 1.2));
+      const t1 = Math.min(dur, best.t1 + 0.6);
+      const kept = all.filter(s => s.t >= t0 && s.t <= t1);
+      if (kept.length > 15) {
         out = kept;
-        trim = { from: w.from, to: w.to, trimmed: dur - (w.to - w.from), how: w.how, rate };
+        seg = { from: t0, to: t1, kind: want, skipped: +other.reduce((t, g) => t + (g.t1 - g.t0), 0).toFixed(1) };
+      }
+    }
+  }
+  if (doTrim && dur > 4 && out.length > 8 && !budgetHit) {
+    const w = findWindow(out, mode, out.length ? out.at(-1).t : dur);
+    if (w) {
+      const kept = out.filter(s => s.t >= w.from && s.t <= w.to);
+      if (kept.length > 8) {
+        const spanBefore = out.at(-1).t - out[0].t;
+        out = kept;
+        trim = { from: w.from, to: w.to, trimmed: spanBefore - (w.to - w.from), how: w.how, rate };
+        if (seg) trim.skippedOther = seg;                       // both cuts disclosed together
       }
     }
   }
@@ -529,15 +634,24 @@ async function sampleVideo(fpsReq, mode, doTrim) {
   samplesInfo = {
     requested: fpsReq, source: srcFps, capped, budgetHit, truncated,
     effective: realFps ? Math.round(realFps) : 0,
-    frames: out.length, scanned: all.length, trim
+    frames: out.length, scanned: all.length, trim, seg
   };
   return out;
 }
 
-const trimMetrics = () => samplesInfo?.trim ? [[
-  "Clip window", `${samplesInfo.trim.from.toFixed(2)}–${samplesInfo.trim.to.toFixed(2)} s`,
-  `cut ${samplesInfo.trim.trimmed.toFixed(1)} s of dead time · ${samplesInfo.trim.how} · analyzed at ${samplesInfo.trim.rate.toFixed(0)} fps`
-]] : [];
+const trimMetrics = () => {
+  const rows = [];
+  if (samplesInfo?.seg) {
+    const s = samplesInfo.seg;
+    rows.push(["Exercise segment", `${s.from.toFixed(1)}–${s.to.toFixed(1)} s`,
+      `kept the ${s.kind === "upright" ? "standing" : "floor"} work · skipped ${s.skipped} s of ${s.kind === "upright" ? "floor" : "standing"} exercise — analysis stopped where this exercise ends`]);
+  }
+  if (samplesInfo?.trim) rows.push([
+    "Clip window", `${samplesInfo.trim.from.toFixed(2)}–${samplesInfo.trim.to.toFixed(2)} s`,
+    `cut ${samplesInfo.trim.trimmed.toFixed(1)} s of dead time · ${samplesInfo.trim.how} · analyzed at ${samplesInfo.trim.rate.toFixed(0)} fps`
+  ]);
+  return rows;
+};
 
 function toPixels(lm, v) {
   return lm.map(p => ({ x: p.x * v.videoWidth, y: p.y * v.videoHeight, v: p.visibility ?? 1 }));
@@ -594,6 +708,181 @@ function bodyScale(samples, heightCm) {
 }
 
 /* =========================================================
+   RECORDING-QUALITY GATE (workbook Task 3)
+   Runs BEFORE anything is scored. It blocks only clips that cannot
+   be measured at all — every blocker carries a concrete retake
+   instruction. Everything else degrades to warnings, and every
+   measurement that becomes unavailable gets its reason recorded,
+   so an unsupported number never appears silently.
+========================================================= */
+function qualityGate(samples, cfg, mode) {
+  const n = samples.length;
+  const blockers = [], warns = [], unavailable = [];
+  const ppm = bodyScale(samples, cfg.heightCm);
+  const vis = i => med(samples.map(s => s.pts[i]?.v ?? 1));
+  const shoW = med(samples.map(s => dist(s.pts[LM.L_SHO], s.pts[LM.R_SHO])));
+  /* Subject size uses the EXTENDED posture, not the median: the shoulder→ankle
+     span folds with a deep squat, a plank, or a tucked jump, and judging frame
+     fill from a folded frame would tell an athlete who fills the screen to move
+     the camera closer. The upper quartile of the span is the straightest pose
+     the clip contains — that is the number the framing advice should use. */
+  const spanPx = samples.map(s => dist(mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), mid(s.pts[LM.L_ANK], s.pts[LM.R_ANK])) + 1).sort((a, b) => a - b);
+  const bodyPx = spanPx[Math.min(spanPx.length - 1, Math.floor(spanPx.length * 0.75))];
+
+  /* ---- 1. required joints, named, with reasons ----
+     Bilateral joints are judged by the BETTER side: from a true side view the
+     far arm and far leg are behind the body, and the model honestly reports
+     them as hard to see. Demanding BOTH sides visible would flag every correct
+     side-view filming as bad data — the measurements read the visible side,
+     so that is the side that counts. */
+  const req = mode === "pushup"
+    ? { shoulders: [LM.L_SHO, LM.R_SHO], elbows: [LM.L_ELB, LM.R_ELB], hands: [LM.L_WRI, LM.R_WRI], hips: [LM.L_HIP, LM.R_HIP] }
+    : mode === "burpee"
+    ? { shoulders: [LM.L_SHO, LM.R_SHO], elbows: [LM.L_ELB, LM.R_ELB], wrists: [LM.L_WRI, LM.R_WRI],
+        hips: [LM.L_HIP, LM.R_HIP], knees: [LM.L_KNE, LM.R_KNE], ankles: [LM.L_ANK, LM.R_ANK] }   // both halves of the chain
+    : { head: [LM.NOSE], shoulders: [LM.L_SHO, LM.R_SHO], hips: [LM.L_HIP, LM.R_HIP], knees: [LM.L_KNE, LM.R_KNE],
+        ankles: [LM.L_ANK, LM.R_ANK], wrists: [LM.L_WRI, LM.R_WRI] };
+  for (const [name, ids] of Object.entries(req)) {
+    const v = ids.length === 1 ? vis(ids[0])
+      : med(samples.map(s => Math.max(s.pts[ids[0]]?.v ?? 0, s.pts[ids[1]]?.v ?? 0)));   // better of the two sides
+    if (v < 0.25) {
+      const msg = `${name} were only ${(v * 100).toFixed(0)}% visible on even the clear side`;
+      if (mode === "pushup" && (name === "hands" || name === "elbows"))
+        blockers.push(`Cannot measure: ${msg} — push-up reps and depth are read from the arms. Retake: film from the side at floor height so both arms and the whole body stay in frame.`);
+      else unavailable.push(`${msg} — anything measured across them is excluded`);
+    } else if (v < 0.55) unavailable.push(`${name} only ${(v * 100).toFixed(0)}% visible — their readings are low-confidence`);
+  }
+
+  /* ---- 2. camera view: detect it and compare with what the profile says ---- */
+  let viewDetected = null;
+  if (mode !== "pushup") {
+    // Front view shows shoulders side by side (~0.25–0.35 body-spans apart);
+    // side view stacks them (< ~0.15). Ambiguity in between is stated, not guessed.
+    const ratio = shoW / (bodyPx + 1);
+    viewDetected = Math.min(vis(LM.L_SHO), vis(LM.R_SHO)) > 0.5 ? (ratio > 0.2 ? "front" : ratio < 0.11 ? "side" : "ambiguous") : "ambiguous";
+    if (viewDetected === "ambiguous")
+      warns.push("Camera view is ambiguous — the shoulders read neither clearly side-by-side nor stacked, so the clip sits between front and side. Trunk-lean and depth readings assume your selected view; film straight-on or straight-from-the-side if unsure.");
+    else if (viewDetected !== cfg.view)
+      warns.push(`Your profile says “${cfg.view}” view but the clip reads as ${viewDetected}. Angles like trunk lean and squat depth are only valid from a true side view — ${viewDetected === "front" ? "either re-film from the side, or expect view-dependent metrics to be flagged." : "check the camera position or update the profile."}`);
+  } else {
+    const upright = med(samples.map(s => Math.abs(mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]).y - mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]).y) / ppm));
+    if (upright > 0.35)
+      blockers.push(`Cannot measure: no horizontal (plank) position appears in this clip — the body stays upright, so it does not contain a push-up set. Retake: start recording once you are already on the floor, camera at floor height from the side, whole body in frame.`);
+  }
+  if (mode === "burpee") {
+    const loYg = samples.map(s => footLowY(s.pts));
+    const maxClear = Math.max(...loYg.map(y => (med(loYg) - y) / ppm));
+    const floorFrac = samples.map(s => {
+      const sh = mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), hp = mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]);
+      return Math.atan2(Math.abs(sh.x - hp.x), Math.max(1e-6, hp.y - sh.y)) * 180 / Math.PI > 60;
+    }).filter(Boolean).length / n;
+    if (floorFrac < 0.02 && maxClear < 0.02)
+      blockers.push("Cannot measure: no burpee chain appears in this clip — there is neither a floor (plank) position nor a feet-off-floor jump. Retake: camera at mid height from the side, whole body in frame, perform full burpees (push-up → feet recover → jump).");
+    if (floorFrac < 0.02) warns.push("No floor (plank) position was seen — the push-up half of the chain cannot be graded from this clip.");
+    if (maxClear < 0.02) warns.push("The feet never left the floor — the jump half of the chain cannot be graded from this clip.");
+  }
+
+  /* ---- 3. stable framing: zoom, pan, drifting subject ----
+     This measures the apparent length of BONES — upper arm, thigh, head-neck —
+     because bones do not change length with the pose. The previous version
+     measured the shoulder→ankle straight line, which folds with the movement:
+     a deep squat, a tucked jump, or a burpee legitimately shortens that line
+     by half, and a locked-off camera was being accused of a 58% zoom. Only a
+     zoom, a crop, or a real change in subject-to-camera distance changes how
+     long an arm looks. If too few frames show clear limb segments, the check
+     says it cannot verify — it does not guess. */
+  const boneScale = s => {
+    const p = s.pts, segs = [];
+    const seg = (i, j) => { if ((p[i]?.v ?? 1) > 0.5 && (p[j]?.v ?? 1) > 0.5) segs.push(dist(p[i], p[j])); };
+    seg(LM.L_SHO, LM.L_ELB); seg(LM.R_SHO, LM.R_ELB);
+    seg(LM.L_HIP, LM.L_KNE); seg(LM.R_HIP, LM.R_KNE);
+    seg(LM.L_ELB, LM.L_WRI); seg(LM.R_ELB, LM.R_WRI);
+    return segs.length >= 2 ? med(segs) : NaN;
+  };
+  const win = Math.max(3, Math.floor(n / 5));
+  const scales = [];
+  for (let a = 0; a + win <= n; a += win) {
+    const f = samples.slice(a, a + win).map(boneScale).filter(Number.isFinite);
+    if (f.length >= Math.max(2, Math.floor(win / 3))) scales.push(med(f));
+  }
+  if (scales.length >= 2) {
+    const zoom = Math.max(...scales) / Math.min(...scales);
+    if (zoom > 1.25)
+      warns.push(`The apparent length of the arm and thigh bones changes ${((zoom - 1) * 100).toFixed(0)}% across the clip — that is a zoom, a crop, or the athlete genuinely moving closer to or farther from the lens (bone length cannot fold with the pose, unlike body span). The pixel scale is not constant, so absolute distances (heights, depths, cm/in) are unreliable from this clip.`);
+  } else unavailable.push("Framing stability could not be verified — too few frames show clearly visible limb segments");
+  const shX = samples.map(s => mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]).x);
+  if (Math.abs(med(shX.slice(-win)) - med(shX.slice(0, win))) > 0.6 * bodyPx)
+    warns.push("The athlete crossed more than half a body-length in frame — camera pan or drifting subject. Lock the camera off and keep the athlete centered.");
+
+  /* ---- 3b. the subject stays INSIDE the frame — the "jumped out of shot" check.
+     When a body leaves the shot, the model keeps guessing: key-joint visibility
+     collapses and landmarks pin against the frame edge. That signature is
+     measured, the lost time ranges are named, and if the scored event (the jump,
+     the push-up bottom) falls inside the lost stretch, the clip is BLOCKED with
+     the exact retake instruction — the money moment is the missing piece, so no
+     number is invented over the gap. */
+  const vw = srcVideo.videoWidth || 0, vh = srcVideo.videoHeight || 0;
+  if (vw && vh) {
+    const KEY = [LM.NOSE, LM.L_SHO, LM.R_SHO, LM.L_HIP, LM.R_HIP, LM.L_ANK, LM.R_ANK];
+    const visKey = samples.map(s => avg(KEY.map(j => s.pts[j]?.v ?? 0)));
+    const base = med(visKey);
+    if (base > 0.5) {                                            // globally poor visibility is section 1's job
+      const pin = s => KEY.filter(j => { const p = s.pts[j]; return p && (p.x <= vw * 0.015 || p.x >= vw * 0.985 || p.y <= vh * 0.015 || p.y >= vh * 0.985); }).length;
+      const bad = samples.map((s, i) => visKey[i] < Math.min(0.5, base * 0.55) || pin(s) >= 3);
+      const runs = [];
+      bad.forEach((b, i) => {
+        if (!b) return;
+        if (runs.length && i - runs.at(-1).b <= 2) runs.at(-1).b = i;
+        else runs.push({ a: i, b: i });
+      });
+      const dt = n > 1 ? (samples.at(-1).t - samples[0].t) / (n - 1) : 1 / 30;
+      const lost = runs.filter(r => (r.b - r.a + 1) * dt >= 0.12);   // ≥ ~0.12 s of subject-out-of-frame
+      const lostFrac = lost.reduce((f, r) => f + (r.b - r.a + 1), 0) / n;
+      const when = lost.map(r => `${samples[r.a].t.toFixed(1)}–${samples[r.b].t.toFixed(1)} s`).join(", ");
+      /* is the scored event inside the lost stretch? */
+      const loY3 = samples.map(s => footLowY(s.pts));
+      const fl3 = med(loY3);
+      const inLost = i => lost.some(r => i >= r.a && i <= r.b);
+      let evt = [], evtName = "";
+      if (mode === "pushup") {
+        evt = samples.map((s, i) => ((ang(s.pts[LM.L_SHO], s.pts[LM.L_ELB], s.pts[LM.L_WRI]) + ang(s.pts[LM.R_SHO], s.pts[LM.R_ELB], s.pts[LM.R_WRI])) / 2 < 100 ? i : -1)).filter(i => i >= 0);
+        evtName = "the bottom of the push-ups";
+      } else {
+        evt = samples.map((s, i) => (fl3 - footLowY(s.pts)) / ppm > 0.05 ? i : -1).filter(i => i >= 0);
+        evtName = mode === "burpee" ? "the jumps and floor phases" : "the jump itself";
+      }
+      const evtLost = evt.length ? evt.filter(inLost).length / evt.length : 0;
+      const retake = " Retake: frame so the WHOLE body stays inside the shot at the highest point of the jump — leave a hand's width of empty space above the head; move the camera back rather than zooming, side-on at hip height.";
+      if (evt.length && evtLost > 0.4)
+        blockers.push(`Cannot measure: the athlete left the camera frame at ${when} — and ${Math.round(evtLost * 100)}% of ${evtName} happened inside that gap. The part that was lost is the part that gets scored, so no height is invented over it.${retake}`);
+      else if (lostFrac > 0.2)
+        blockers.push(`Cannot measure: the athlete was out of frame for ${Math.round(lostFrac * 100)}% of the clip (${when}).${retake}`);
+      else if (lost.length)
+        warns.push(`The athlete partly left the frame at ${when} — measurements from those moments are unreliable. Keep a hand's width of space above the head when framing the retest.`);
+    }
+  }
+
+  /* ---- 4. complete repetition actually recorded ---- */
+  if (mode !== "pushup" && mode !== "burpee") {
+    const loYs = samples.map(s => footLowY(s.pts));
+    const fl = med(loYs);
+    const tail = samples.slice(Math.floor(n * 0.9));
+    if (tail.length && Math.max(...tail.map(s => footLowY(s.pts))) < fl - 0.05 * ppm)
+      warns.push("The clip ends while the feet are still off the floor — the landing was not recorded, so flight time may be cut short. Record about half a second past the landing next time.");
+  } else {
+    const el = samples.map(s => (ang(s.pts[LM.L_SHO], s.pts[LM.L_ELB], s.pts[LM.L_WRI]) + ang(s.pts[LM.R_SHO], s.pts[LM.R_ELB], s.pts[LM.R_WRI])) / 2);
+    if (Math.min(...el) > 120)
+      warns.push("The elbows never read below ~120° — no full lowering is visible, so reps will be rejected. Lower until the chest is a fist off the floor for the retest.");
+  }
+
+  /* ---- 5. subject large enough for usable landmarks ---- */
+  if (srcVideo.videoHeight && bodyPx / srcVideo.videoHeight < 0.12)
+    warns.push(`The athlete fills only ${((bodyPx / srcVideo.videoHeight) * 100).toFixed(0)}% of the frame height — landmark precision is coarse at this distance. Move the camera closer (or crop in) for the retest.`);
+
+  return { blockers, warns, unavailable, view: viewDetected };
+}
+
+/* =========================================================
    JUMP SQUAT / GAME FOOTAGE ANALYSIS
 ========================================================= */
 const SPORT_BENCH = {
@@ -604,6 +893,20 @@ const SPORT_BENCH = {
   running:      { elite: 65, comp: 52 },
   weightlifting:{ elite: 80, comp: 65 }
 };
+
+/* Workbook Task 1 — ONE shared sub-frame event timer. Takeoff/landing (and any
+   threshold crossing of a sampled trace) are interpolated between frames with the
+   same linear model everywhere that times an event, so the same clip cannot yield
+   different event times in two modes because one rounded to frames. `trace` is a
+   per-sample series; the edge being timed lies between samples a and b. */
+function subFrameEdge(samples, trace, a, b, level) {
+  const ta = samples[Math.max(0, Math.min(samples.length - 1, a))].t;
+  const tb = samples[Math.max(0, Math.min(samples.length - 1, b))].t;
+  const d = trace[b] - trace[a];
+  if (!Number.isFinite(d) || Math.abs(d) < 1e-6) return tb;
+  const f = Math.max(0, Math.min(1, (level - trace[a]) / d));
+  return ta + f * (tb - ta);
+}
 
 function analyzeJump(samples, cfg) {
   const n = samples.length;
@@ -636,14 +939,9 @@ function analyzeJump(samples, cfg) {
   let i0 = apex, i1 = apex;
   while (i0 > 0 && footUp[i0] > thr) i0--;
   while (i1 < n - 1 && footUp[i1] > thr) i1++;
-  const crossing = (a, b, level) => {          // time the foot trace passes `level`
-    const d = footUp[b] - footUp[a];
-    if (!Number.isFinite(d) || Math.abs(d) < 1e-6) return samples[b].t;
-    const f = Math.max(0, Math.min(1, (level - footUp[a]) / d));
-    return samples[a].t + f * (samples[b].t - samples[a].t);
-  };
-  const tTakeoff = crossing(i0, i0 + 1, thr);
-  const tLand = crossing(i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
+  // Task 1: the shared sub-frame timer — identical math in every mode that times events
+  const tTakeoff = subFrameEdge(samples, footUp, i0, i0 + 1, thr);
+  const tLand = subFrameEdge(samples, footUp, i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
   /* slow-mo files are time-stretched: kT = real seconds per file second */
   const kT = cfg.timeScale || 1;
   const tFlight = Math.max(0, tLand - tTakeoff) * kT;
@@ -729,13 +1027,11 @@ function analyzeJump(samples, cfg) {
   const loadPenalty = cfg.loadKg > 0 ? Math.min(15, cfg.loadKg / mass * 40) : 0; // loaded jumps are lower — normalize expectation
   const heightScore = clamp01(jumpCm / (levelExp + loadPenalty + 8)) * 100;
 
-  const depthScore = depthCm < 5 ? 10 :
-    knee > 130 ? 35 : knee > 110 ? 70 : knee >= 80 ? 100 : knee >= 60 ? 85 : 65;
+  const depthScore = depthCm < 5 ? 10 : ramp(knee, [[50, 68], [62, 84], [80, 98], [95, 100], [110, 99], [122, 80], [132, 48], [146, 28]]);
   const extScore = clamp01(((extHip + extKnee) / 2 - 140) / 35) * 100;
-  const trunkScore = Math.abs(leanTakeoff) < 8 ? 70 :
-    Math.abs(leanTakeoff) <= 50 ? 100 : 60;
-  const headScore = headTilt === null ? 80 : headTilt < 15 ? 100 : headTilt < 30 ? 80 : 55;
-  const stanceScore = Math.abs(stanceCm - shW) < 8 ? 100 : Math.abs(stanceCm - shW) < 18 ? 75 : 50;
+  const trunkScore = ramp(Math.abs(leanTakeoff), [[0, 72], [7, 88], [14, 100], [42, 100], [52, 80], [70, 58]]);
+  const headScore = headTilt === null ? 80 : ramp(headTilt, [[0, 100], [15, 97], [26, 80], [42, 58], [60, 45]]);
+  const stanceScore = ramp(Math.abs(stanceCm - shW), [[0, 100], [9, 93], [15, 72], [26, 55], [40, 45]]);
 
   const subs = {
     "Explosiveness / jump height": Math.round(heightScore),
@@ -784,15 +1080,48 @@ function analyzeJump(samples, cfg) {
     score = Math.min(score, 62);
   }
 
+  /* Task 7 — every feet-off-floor run in the clip is listed and judged on its
+     own; the best valid flight is what the score above used. Rejected flights
+     stay visible with their reason instead of being quietly discarded. */
+  const flights = [];
+  for (let i = 0; i < n; i++) {
+    if (footUp[i] > thr) {
+      if (flights.length && i - flights.at(-1).b <= 2) flights.at(-1).b = i;
+      else flights.push({ a: i, b: i });
+    }
+  }
+  const jumpReps = flights.map(r => {
+    const i0 = r.a, i1 = r.b;
+    const tT = subFrameEdge(samples, footUp, i0, i0 + 1, thr), tL = subFrameEdge(samples, footUp, i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
+    const tf = Math.max(0, tL - tT) * kT;
+    const hF = g * tf * tf / 8;
+    const rise = Math.max(...hip.slice(i0, i1 + 1)) - base;
+    const bad = [];
+    if (tf < 0.10) bad.push("flight too short to time");
+    else if (tf > 1.2) bad.push("flight implausibly long");
+    if (fpsEff < 12) bad.push("frame rate too low to time flight");
+    if (!(rise > 0.02 && hF > rise * 0.45 && hF < rise * 2.2)) bad.push("flight time and hip rise disagree");
+    if (hF >= 1.2) bad.push("implied height not human");
+    return { t: tT, scored: i0 <= apex && apex <= i1,
+             cells: [`flight ${(tf * 1000).toFixed(0)} ms`, `height ${showIn(hF * 100)}`, `hip rise ${showIn(rise * 100, 1)}`],
+             compliant: !bad.length, why: bad.join(", ") };
+  });
+
   const rep = {
     mode: cfg.sport === "general" ? "Jump squat" : `Jump analysis (${cfg.sport})`,
     score: Math.round(score), subs, method, caveat,
     metrics: [
       ...trimMetrics(),
-      ["Vertical jump height", showIn(jumpCm), `${showCm(jumpCm)} · ${method}${heightTrusted ? "" : " · ⚠ unverified"}`],
-      ["Flight time", flightValid ? `${(tFlight * 1000).toFixed(0)} ms` : "not measured",
-        flightValid ? `sampled at ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`
-          : `not used — ${whyNoFlight}`],
+      ["Jump height (scored)", showIn(jumpCm), `${showCm(jumpCm)} · via ${method}${heightTrusted ? "" : " · ⚠ unverified"}`],
+      ["Flights detected", String(flights.length),
+        `${jumpReps.filter(x => x.compliant).length} passed validation · the best valid flight was scored${flights.length > 1 ? " · others listed in the breakdown" : ""}`],
+      /* Task 2 — the two estimates are different quantities; name and show both. */
+      ["Height A — flight time", hFromFlight > 0.01 ? showIn(hFromFlight * 100) : "n/a",
+        flightValid ? `h = g·t²/8 from a ${(tFlight * 1000).toFixed(0)} ms flight, sub-frame interpolated @ ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`
+          : `flight read ${(tFlight * 1000).toFixed(0)} ms but was rejected — ${whyNoFlight}`],
+      ["Height B — hip rise (standing→apex)", showIn(hipRise * 100), "pixel-calibrated approximation: needs no flight phase, but camera zoom/pan inflates it"],
+      ["Height A/B agreement check", (hipRise > 0.02 && hFromFlight > 0.01) ? `${(Math.min(hFromFlight, hipRise) / Math.max(hFromFlight, hipRise) * 100).toFixed(0)}%` : "n/a",
+        (hipRise > 0.02 && hFromFlight > 0.01) ? (agrees ? "methods agree — height is consistent" : "DISAGREE — timing or scale is wrong; scrub takeoff & landing to inspect") : "only one method had usable data"],
       ["Countermovement depth", showIn(depthCm, 1), `${showCm(depthCm)} · ${parallaxOK ? "clear dip" : "⚠ shallow/no crouch"}`],
       ["Knee angle at bottom", `${knee.toFixed(0)}°`, knee > 130 ? "shallow" : knee >= 80 ? "good" : "deep"],
       ["Trunk lean @ takeoff", `${leanTakeoff.toFixed(0)}°`, ""],
@@ -813,6 +1142,8 @@ function analyzeJump(samples, cfg) {
   };
 
   rep.perspective = jumpPerspective(jumpCm, cfg, bench, levelExp);
+  /* Task 5 — event times so each cue can link to the frame it is about. */
+  const ev = rep.ev = { crouchT: samples[crouch].t, takeoffT: tTakeoff, landT: tLand, apexT: samples[apex].t };
   if (!heightTrusted) {
     /* The benchmark comparisons are built from the height we just said we cannot
        trust, so they would contradict the warning a line above them. */
@@ -824,11 +1155,38 @@ function analyzeJump(samples, cfg) {
   }
   rep.feedback = jumpFeedback(subs, { knee, depthCm, leanTakeoff, headTilt, stanceCm, shW,
     armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport,
-    heightTrusted });
+    heightTrusted, ev });
+  /* Task 2: when the two height methods disagree, make it an inspectable cue,
+     not a footnote — ▶ jumps to takeoff so the user can verify the event frames. */
+  if (!flightValid && hipRise > 0.02 && hFromFlight > 0.01 && !agrees)
+    rep.feedback.unshift({ level: "warn", area: "Measurement", t: tTakeoff,
+      tip: `The two height methods disagree: flight time implies ${showIn(hFromFlight * 100, 1)}, but the hips only rose ${showIn(hipRise * 100, 1)} above standing. ▶ on this card jumps to the takeoff frame — scrub frame by frame; whichever event (takeoff or landing) the picture contradicts is where the timing went wrong.` });
+  /* Task 5: attach each cue to the frame its area is about. */
+  const AREA_T = { "Squat angle": ev.crouchT, "Foot position": ev.crouchT, "Arm distribution": ev.takeoffT, "Head/trunk": ev.apexT, "Extension": ev.takeoffT };
+  rep.feedback.forEach(f => { if (f.t === undefined) f.t = AREA_T[f.area] ?? null; });
+  rep.reps = jumpReps;
   return rep;
 }
 
 const clamp01 = x => Math.max(0, Math.min(1, x));
+
+/* Scoring ramps instead of steps. A step function turns a one-pixel landmark
+   wobble at a boundary into a visible score jump — the same video came out
+   69 / 70 / 74 on three runs because a trunk or depth reading sat right on a
+   band edge and jitter flipped it. A ramp makes the score only as jumpy as the
+   data really is. Anchors are [x, score] pairs, linear between, clamped outside. */
+function ramp(x, pts) {
+  if (!Number.isFinite(x)) return pts[0][1];
+  if (x <= pts[0][0]) return pts[0][1];
+  const last = pts[pts.length - 1];
+  if (x >= last[0]) return last[1];
+  for (let i = 1; i < pts.length; i++)
+    if (x <= pts[i][0]) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+    }
+  return last[1];
+}
 
 function jumpPerspective(cm, cfg, bench, levelExp) {
   const rows = [];
@@ -897,16 +1255,426 @@ function jumpFeedback(s, m) {
 }
 
 /* =========================================================
+   SQUAT PROTOCOLS (workbook Task 4) — normal / paused / single-leg.
+   Reps come from the hip trace; no flight phase is required. Every
+   metric is taken only from the view that can see it: knee flexion
+   and sagittal trunk lean from the SIDE, knee tracking (valgus) and
+   pelvic level from the FRONT. What the current view cannot show is
+   left unmeasured WITH ITS REASON — never inferred from the wrong
+   plane. Paused squats are graded on a motionless hold, and are NOT
+   penalized for the slow tempo that is the point of the protocol.
+========================================================= */
+function analyzeSquat(samples, cfg) {
+  const n = samples.length;
+  if (n < 20) throw "Not enough pose data for squat analysis — record ~5 s of continuous reps.";
+  const ppm = bodyScale(samples, cfg.heightCm);
+  const protocol = cfg.squatProtocol || "normal";
+  const kT = cfg.timeScale || 1;
+
+  const loYs = samples.map(s => footLowY(s.pts));
+  const quiet = loYs.map((y, i) => Math.abs(y - med(loYs)) < 0.06 * ppm ? i : -1).filter(i => i >= 0);
+  const stand = quiet.length >= 5 ? quiet : Array.from({ length: Math.max(5, Math.floor(n * 0.25)) }, (_, i) => i);
+  const floorY = med(stand.map(i => loYs[i]));
+  /* All windows below are defined in SECONDS, not frames. A fixed frame count
+     means different things at different sampling rates — 8 frames is a brisk
+     0.27 s at 30 fps but a whole 0.8 s at 10 fps — and a trimmed re-export of
+     the same clip often arrives at a different frame rate. Frame-based windows
+     were a real way for two cuts of the same squat set to score 10 points
+     apart with identical form. */
+  const fpsAvg = n > 1 ? (n - 1) / Math.max(1e-3, samples.at(-1).t - samples[0].t) : 30;
+  const wSm = Math.max(3, Math.min(11, (Math.round(fpsAvg * 0.15) | 1)));   // ≈ 0.15 s, odd, 3–11 frames
+  const hip = smooth(samples.map(s => (floorY - mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]).y) / ppm), wSm);
+
+  /* Airborne events — feet-off-floor runs — are JUMPS, not squat reps. Left in,
+     they poison everything: the crouch before a jump counts as a frantic squat
+     ("dropped, not descended"), the apex inflates the standing baseline, and a
+     mixed clip scores lower than the same squats filmed alone — for reasons that
+     have nothing to do with the squatting. So squat scoring runs on the GROUNDED
+     reps only, and every excluded jump is counted and named, never dropped in
+     silence. Film protocols in separate clips for the cleanest read. */
+  const clear = loYs.map(y => (floorY - y) / ppm);            // metres the feet left the floor
+  const air = clear.map(c => c > 0.045);                      // ≈ 4.5 cm: airborne, not jitter
+  let jumps = 0;
+  for (let i = 1; i < n; i++) if (air[i] && !air[i - 1]) jumps++;
+  const airPad = Math.max(2, Math.round(fpsAvg * 0.15));        // takeoff/landing frames sit beside flights
+  const nearAir = air.map((_, i) => {
+    for (let j = Math.max(0, i - airPad); j <= Math.min(n - 1, i + airPad); j++) if (air[j]) return true;
+    return false;
+  });
+  const hipG = hip.filter((_, i) => !nearAir[i]);             // grounded hip trace for the baseline
+  /* Standing baseline = the 85th-percentile hip height of the GROUNDED frames:
+     feet stay planted in a squat, so EVERY frame is quiet, and on a rep-heavy
+     trimmed clip the median would call the bottom of the squat "standing".
+     A jump's apex is the highest hip in the clip — including it here would
+     lift the baseline and distort every drop measurement. */
+  const base = hipG.length >= 10
+    ? [...hipG].sort((a, b) => b - a)[Math.floor(hipG.length * 0.15)]
+    : Math.max(...hip);
+
+  const rawBottoms = [];
+  for (let i = 3; i < n - 3; i++)
+    if (!nearAir[i] && hip[i] <= hip[i - 1] && hip[i] <= hip[i + 1] && hip[i] < base - (protocol === "single" ? 0.12 : 0.15) &&
+        (rawBottoms.length === 0 || samples[i].t - samples[rawBottoms.at(-1)].t > 0.25)) rawBottoms.push(i);
+  /* A paused rep holds still at the bottom, and a flat plateau makes EVERY
+     plateau frame a local minimum — without this merge one held rep would be
+     counted as several reps. Minima merge only if the hip never rose between
+     them; two real reps with a stand between always stay separate. */
+  const bottoms = [];
+  for (const b of rawBottoms) {
+    const last = bottoms.at(-1);
+    if (last !== undefined && hip[b] - hip[last] < 0.03 &&
+        Math.max(...hip.slice(last, b + 1)) - hip[last] < 0.06) continue;
+    bottoms.push(b);
+  }
+  if (!bottoms.length)
+    throw jumps
+      ? `No squat reps detected — the clip holds ${jumps} airborne event${jumps > 1 ? "s" : ""} (a jump, or feet leaving the floor) but no grounded squat. A jump is not a squat rep: run this clip on the Jump Squat tab, or film the squat set as its own clip.`
+      : `No squat reps detected — sink until the knees pass ~90° (more than ${protocol === "single" ? 12 : 15} cm of hip drop below standing) and keep the whole body in frame.`;
+
+  const view = (cfg.viewDetected && cfg.viewDetected !== "ambiguous") ? cfg.viewDetected : cfg.view;
+  const front = view === "front";
+  const at = i => samples[Math.max(0, Math.min(n - 1, i))].pts;
+
+  const depthCm = med(bottoms.map(i => base - hip[i])) * 100;
+  const kneesArr = bottoms.map(i => { const p = at(i); return avg([ang(p[LM.L_ANK], p[LM.L_KNE], p[LM.L_HIP]), ang(p[LM.R_ANK], p[LM.R_KNE], p[LM.R_HIP])]); });
+  const kneeMed = med(kneesArr);
+  const holds = bottoms.map(i => {
+    let a = i, b = i;
+    while (a > 0 && hip[a] - hip[i] < 0.03) a--;    // at most 3 cm above the minimum
+    while (b < n - 1 && hip[b] - hip[i] < 0.03) b++;
+    return (samples[b].t - samples[a].t) * kT;
+  });
+  const holdMed = med(holds);
+  /* Descent time walks BACK from the bottom until the hip is back at the
+     top of the rep (standing band, or the local peak between reps). */
+  const descents = bottoms.map(i => {
+    let a = i;
+    while (a > 2 && hip[a] < base - 0.02) {
+      if (hip[a] > hip[a - 1] && hip[a] >= hip[a + 1] && hip[a] > hip[i] + 0.10) break;
+      a--;
+    }
+    return (samples[i].t - samples[a].t) * kT;
+  });
+  const descMed = med(descents);
+  const lean = med(bottoms.map(i => {
+    const p = at(i), sh = mid(p[LM.L_SHO], p[LM.R_SHO]), hp = mid(p[LM.L_HIP], p[LM.R_HIP]);
+    return Math.atan2(Math.abs(sh.x - hp.x), Math.max(1e-6, hp.y - sh.y)) * 180 / Math.PI;
+  }));
+
+  /* front-view-only readings */
+  let valgus = null, pelvDrop = null;
+  if (front) {
+    if (protocol !== "single")
+      valgus = med(bottoms.map(i => {
+        const p = at(i);
+        return Math.abs(p[LM.L_KNE].x - p[LM.R_KNE].x) / (Math.abs(p[LM.L_ANK].x - p[LM.R_ANK].x) + 1e-6);
+      }));                                   // < ~0.92: knees inside the feet
+    pelvDrop = med(bottoms.map(i => { const p = at(i); return Math.abs(p[LM.L_HIP].y - p[LM.R_HIP].y) / ppm * 100; }));
+  }
+
+  const bottomT = samples[bottoms[Math.floor(bottoms.length / 2)]].t;
+
+  /* Task 7 — per-rep evidence and protocol compliance, with the missed rule named. */
+  const repsArr = bottoms.map((i, k) => {
+    const bad = [];
+    if (kneesArr[k] > 110) bad.push("above parallel");
+    if (protocol === "paused" && holds[k] < 1.2) bad.push("no real pause");
+    if (descents[k] < 0.5) bad.push("dropped, not descended");
+    return { t: samples[i].t, cells: [`drop ${showIn((base - hip[i]) * 100, 1)}`, `knee ${kneesArr[k].toFixed(0)}°`, `hold ${holds[k].toFixed(2)} s`],
+             compliant: !bad.length, why: bad.join(", ") };
+  });
+  const compliantN = repsArr.filter(x => x.compliant).length;
+
+  /* scoring — readings the view cannot support are absent, never zero.
+     All ramps (see ramp()): a rep counted once as compliant should not
+     make the score flip bands on the next run of the same clip. */
+  const subs = {
+    "Depth at bottom": Math.round(ramp(kneeMed, [[40, 68], [55, 88], [72, 100], [100, 100], [112, 76], [128, 52], [150, 32]])),
+    "Bottom control": protocol === "paused"
+      ? Math.round(ramp(holdMed, [[0.1, 40], [0.7, 66], [1.25, 92], [1.7, 100], [3.5, 100]]))
+      : Math.round(ramp(descMed, [[0.2, 40], [0.5, 58], [1.0, 92], [1.6, 100], [3.4, 100], [5.0, 72], [7, 62]])),
+    [front ? "Trunk control (lateral)" : "Trunk position"]: Math.round(front
+      ? ramp(lean, [[2, 100], [10, 96], [15, 76], [24, 48], [35, 38]])
+      : ramp(lean, [[2, 66], [10, 84], [24, 99], [44, 100], [54, 72], [70, 44]]))
+  };
+  if (front && valgus !== null) subs["Knee tracking"] = Math.round(ramp(valgus, [[0.68, 38], [0.8, 56], [0.92, 84], [0.99, 100], [1.1, 100]]));
+  if (pelvDrop !== null) subs["Pelvic level"] = Math.round(ramp(pelvDrop, [[0.4, 100], [2, 92], [3, 68], [5, 48], [8, 38]]));
+  const score = Math.round(avg(Object.values(subs)));
+
+  const rep = {
+    mode: `Squat — ${protocol === "paused" ? "paused" : protocol === "single" ? "single-leg" : "normal"} protocol`,
+    score, subs,
+    metrics: [
+      ...trimMetrics(),
+      ["Reps detected", String(bottoms.length), `${compliantN} met the protocol rules` + (compliantN < bottoms.length ? " — see breakdown" : "")],
+      ["Hip drop below standing", showIn(depthCm, 1), `${showCm(depthCm)} · ${depthCm >= 25 ? "deep" : depthCm >= 15 ? "moderate" : "shallow"}`],
+      ["Knee angle @ bottom", `${kneeMed.toFixed(0)}°`, kneeMed <= 100 ? "parallel or below ✓" : "above parallel"],
+      ["Still time @ bottom", `${holdMed.toFixed(2)} s`, protocol === "paused" ? (holdMed >= 1.2 ? "clean pause ✓" : "no true 1–2 s hold") : "reported; scored for the paused protocol"],
+      ["Descent time", `${descMed.toFixed(2)} s`, descMed < 0.5 ? "dropping, not descending" : "controlled"],
+      [`Trunk angle @ bottom (${front ? "front view" : "side view"})`, `${lean.toFixed(0)}°`, front ? "reads as lateral lean on a front clip" : "target 25–45° forward"],
+      front
+        ? ["Knee / ankle width @ bottom", valgus === null ? "n/a" : `${(valgus * 100).toFixed(0)}%`, valgus === null ? "single-leg: not measurable bilaterally" : valgus < 0.92 ? "knees inside the feet — valgus" : "knees over feet ✓"]
+        : ["Knee tracking (valgus)", "not measurable", "needs a front-view clip — the sagittal plane cannot show knees caving"],
+      front
+        ? ["Pelvic level difference @ bottom", showIn(pelvDrop, 1), pelvDrop < 2 ? "level ✓" : "hip hiker detected"]
+        : ["Pelvic level", "not measurable", "needs a front-view clip"]
+    ]
+  };
+  if (jumps) rep.metrics.push(["Airborne events excluded", String(jumps),
+    "feet left the floor — a jump is not a squat rep; the score covers the grounded reps only"]);
+
+  rep.perspective = [
+    { tier: "info", txt: "Protocol goals — normal: continuous controlled reps, 2–3 s down, parallel-or-below depth. Paused: a deliberate 1–2 s motionless hold at the bottom, which switches the stretch reflex off and forces the rep out of the hole with position and drive. Single-leg: pelvis level and trunk quiet — the front view is the graded view." },
+    { tier: "info", txt: front
+      ? "View note: this clip reads as FRONT — knee tracking and pelvic level are graded from it; knee flexion and forward trunk lean are only approximations along the camera axis."
+      : "View note: this clip reads as SIDE — depth, knee flexion and forward lean are graded from it; knee valgus and pelvic level are left unmeasured rather than guessed." }
+  ];
+  if (jumps) rep.perspective.unshift({ tier: "warn", txt: `Mixed protocol clip: ${jumps} jump event${jumps > 1 ? "s" : ""} (feet off the floor) found alongside the squatting and EXCLUDED from this score — a jump-squat is its own protocol, and grading one as a squat is exactly what makes a whole-video score disagree with the squat-only clip. ${bottoms.length} grounded rep${bottoms.length === 1 ? "" : "s"} scored here; run the flight through the Jump Squat tab to grade it properly, or film each protocol as its own clip.` });
+
+  const F = [];
+  const add = (level, area, tip, t = null) => F.push({ level, area, tip, t });
+  if (kneeMed > 120) add("bad", "Depth", `Bottom was above parallel (knee ~${kneeMed.toFixed(0)}°). ${protocol === "paused" ? "A pause only counts once it is AT parallel — " : ""}Sink until the knees pass 90°, heels flat, chest proud. Practice: pause squats to a box set just below your current bottom.`, bottomT);
+  else if (kneeMed >= 55) add("good", "Depth", `Solid depth (knee ~${kneeMed.toFixed(0)}°, ${showIn(depthCm, 1)} of hip drop) — that is the range this protocol is graded on.`, bottomT);
+  else add("warn", "Depth", `Very deep (knee ~${kneeMed.toFixed(0)}°). Fine while position holds — watch for the lower back rounding at the bottom on the next clip.`, bottomT);
+
+  if (protocol === "paused") {
+    if (holdMed >= 1.2) add("good", "Bottom control", `Clean ${holdMed.toFixed(1)} s motionless hold — the stretch reflex is off, so this rep was pure position + drive. Don't creep deeper during the hold; freeze, then drive.`, bottomT);
+    else if (holdMed >= 0.7) add("ok", "Bottom control", `Only ~${holdMed.toFixed(1)} s still at the bottom — the protocol wants a full 1–2 s stop. Sink, freeze (breathe and brace), then drive up. No bounce.`, bottomT);
+    else add("bad", "Bottom control", `No real pause was held — the hip trace bounced straight through the bottom. That is a normal squat with intent to pause, not a paused squat: freeze for a full two seconds at the deepest point.`, bottomT);
+  } else {
+    if (descMed < 0.5) add("warn", "Descent", `${descMed.toFixed(2)} s down is dropping under gravity, not controlling it. Own the descent: 2–3 s down, then drive up.`, bottomT);
+    else if (descMed <= 4) add("good", "Descent", `Controlled ${descMed.toFixed(1)} s descent — you loaded the position instead of falling into it.`, bottomT);
+  }
+
+  if (front) {
+    if (valgus !== null && valgus < 0.92) add("bad", "Knee tracking", `Knees caved inside the feet at the bottom — knee width read only ${(valgus * 100).toFixed(0)}% of ankle width. This is exactly the front-view fault the protocol grades: think 'screw the feet outward, knees to the second toe', and go lighter until tracking holds.`, bottomT);
+    else if (valgus !== null) add("good", "Knee tracking", `Knees stayed stacked over the feet (width ratio ${(valgus * 100).toFixed(0)}%) — textbook front-view tracking.`, bottomT);
+    if (pelvDrop > 2) add(protocol === "single" ? "bad" : "warn", "Pelvic level", `Pelvis dropped ${showIn(pelvDrop, 1)} side to side at the bottom${protocol === "single"
+      ? " — on a single-leg squat this IS the primary fault: the glute medius is losing the stance hip. Shallow the range until the pelvis stays level, then rebuild depth."
+      : " — a hip hiker. Spread the floor through both feet and check left-vs-right foot pressure."}.`, bottomT);
+    else add("good", "Pelvic level", `Pelvis stayed level (±${showIn(pelvDrop, 1)}) — strong frontal-plane control.`, bottomT);
+    if (lean > 18) add("warn", "Trunk", `Lateral trunk lean ${lean.toFixed(0)}° off vertical — a sideways shift usually unloading one side. Eyes forward, brace 360°, weight between the feet.`, bottomT);
+  } else {
+    if (lean > 55) add("bad", "Trunk", `${lean.toFixed(0)}° of forward lean past the useful range — the hips rose faster than the chest. Lead with the chest and drive the knees out.`, bottomT);
+    else if (lean >= 25) add("good", "Trunk", `${lean.toFixed(0)}° forward lean — right in the 25–45° power range.`, bottomT);
+    else add("ok", "Trunk", `Very upright (${lean.toFixed(0)}°). Fine for a high-bar style; a little more forward set recruits more glute.`);
+  }
+
+  if (front && protocol !== "single") add("info", "View coverage", `Knee flexion and forward lean are approximations on this front clip (the sagittal plane runs along the camera axis). Pair a front clip with a side clip of the same set for the protocol-complete grade — history saves both.`, null);
+  if (!front) add("info", "View coverage", `Knee valgus and pelvic level are not measurable from a side view, so they stay unmeasured rather than estimated. A second, front-facing clip of the same set completes the picture.`, null);
+  if (protocol === "single") add("info", "Single-leg caveats", `Single-camera 2-D cannot see the free leg drifting fore/aft or torso rotation — film the set from BOTH front and side; the app compares the two sessions through saved history.`, null);
+
+  rep.feedback = F;
+  rep.reps = repsArr;
+  return rep;
+}
+
+/* =========================================================
+   BURPEE CHAIN ANALYSIS — "push-up + jump squat all together".
+   One rep = one FLOOR phase (plank, ideally with a push-up) followed by one
+   AIRBORNE phase before the next floor phase. The chain is what gets graded:
+   push-up depth, floor→air transition speed, and real flight time — and a
+   chain missing a link is REJECTED with the missing link named, not silently
+   counted. Phases come from the two detectors the other tabs already use:
+   torso tilt (upright vs plank) and feet-off-floor clearance.
+========================================================= */
+function analyzeBurpee(samples, cfg) {
+  const n = samples.length;
+  if (n < 24) throw "Not enough pose data for burpee analysis — record ~10 s of continuous burpees.";
+  const ppm = bodyScale(samples, cfg.heightCm);
+  const kT = cfg.timeScale || 1;
+  const at = i => samples[Math.max(0, Math.min(n - 1, i))].pts;
+
+  /* ---- phase map: floor vs standing from torso tilt ---- */
+  const tilt = smooth(samples.map(s => {
+    const sh = mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), hp = mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]);
+    return Math.atan2(Math.abs(sh.x - hp.x), Math.max(1e-6, hp.y - sh.y)) * 180 / Math.PI;
+  }), 3);
+  const floorRuns = [];
+  for (let i = 0; i < n; i++) {
+    if (tilt[i] > 60) { if (floorRuns.length && i - floorRuns.at(-1).b <= 2) floorRuns.at(-1).b = i; else floorRuns.push({ a: i, b: i }); }
+  }
+  const floors = floorRuns.filter(r => (samples[r.b].t - samples[r.a].t) >= 0.3);
+
+  /* ---- phase map: airborne from foot clearance ----
+     Same threshold formula and the SAME sub-frame edge timer as the Jump tab
+     (workbook Task 1: one shared implementation), so a jump filmed once and run
+     through both tabs yields matching event times. */
+  const loYs = samples.map(s => footLowY(s.pts));
+  const floorY = med(loYs);
+  const thrA = Math.max(0.05, 0.045 * (cfg.heightCm / 100));
+  const footUpB = loYs.map(y => (floorY - y) / ppm);
+  const air = footUpB.map(y => y > thrA);
+  const airRuns = [];
+  for (let i = 0; i < n; i++) {
+    if (air[i]) { if (airRuns.length && i - airRuns.at(-1).b <= 2) airRuns.at(-1).b = i; else airRuns.push({ a: i, b: i }); }
+  }
+  const edgeT = (a, b) => subFrameEdge(samples, footUpB, a, b, thrA);
+  const flights = airRuns
+    .map(r => ({ ...r, t0: edgeT(r.a - 1, r.a), t1: edgeT(r.b, r.b + 1) }))
+    .filter(x => (x.t1 - x.t0) * kT >= 0.08);
+
+  if (!floors.length && !flights.length)
+    throw "No burpee chain detected — the clip shows neither a floor (plank) position nor a feet-off-floor jump. Perform full burpees with the whole body in frame, camera at mid height from the side.";
+
+  /* ---- pairing: each floor phase claims the NEXT flight before the next floor phase ---- */
+  const usedFlight = new Set();
+  const chains = floors.map(f => {
+    const fl = flights.find(x => x.a > f.b && !usedFlight.has(x) &&
+      !floors.some(g => g !== f && g.a > f.b && g.a <= x.a));
+    if (fl) usedFlight.add(fl);
+    return { f, fl: fl || null };
+  });
+  const strayFlights = flights.filter(x => !usedFlight.has(x));   // jumps with no push-up before them
+  const repN = floors.length + strayFlights.length;
+  if (!repN) throw "No burpee reps detected — drop to the floor and jump back up inside the clip.";
+
+  /* ---- per-rep measurements and compliance ----
+     The push-up half can be done on the toes or on the knees. Which one is read
+     from the clip: the knee either rests on the floor (a knee push-up) or floats
+     15-30 cm above it, and a kneeling push-up holds a sharply bent knee. Body
+     line is then judged against the RIGHT support point — the knee for the knee
+     variation (as the Push-Up tab does), the ankle for standard — so a correct
+     knee burpee is never flagged for a "broken" ankle line. */
+  const rows = chains.map(({ f, fl }) => {
+    let minElbow = 180, elbowAt = f.a;
+    for (let i = f.a; i <= f.b; i++) {
+      const p = at(i);
+      const e = (ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI]) + ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])) / 2;
+      if (e < minElbow) { minElbow = e; elbowAt = i; }
+    }
+    let kneeClear = NaN, knAng = NaN, cnt = 0;
+    for (let i = f.a; i <= f.b; i++) {
+      const p = at(i);
+      kneeClear = ((kneeClear || 0) * cnt + (floorY - mid(p[LM.L_KNE], p[LM.R_KNE]).y) / ppm) / (cnt + 1);
+      knAng = ((knAng || 0) * cnt + ang(p[LM.L_ANK], p[LM.L_KNE], p[LM.L_HIP])) / (cnt + 1);
+      cnt++;
+    }
+    const rowVariant = (kneeClear < 0.07 && knAng < 140) ? "knee" : "standard";
+    const p = at(elbowAt);                                     // body line judged at the bottom of the push-up
+    const sh = mid(p[LM.L_SHO], p[LM.R_SHO]), hp = mid(p[LM.L_HIP], p[LM.R_HIP]);
+    let dev;                                                   // meters of body-line fault at the bottom
+    if (rowVariant === "knee") {
+      /* Knees down: the hip naturally sits a little ABOVE the straight shoulder→knee
+         chord (flat torso, thigh running down to the knee), so a chord distance would
+         flag every correct knee push-up as a "pike". Angle at the hip is the honest
+         test here: straight ≈ 180°, a piking hip drops under ~140°. */
+      const kn = mid(p[LM.L_KNE], p[LM.R_KNE]);
+      dev = Math.max(0, (140 - ang(sh, hp, kn)) * 0.0018);     // degrees past 140 → meters on the sag scale
+    } else {
+      const an = mid(p[LM.L_ANK], p[LM.R_ANK]);
+      const dxL = an.x - sh.x, dyL = an.y - sh.y;
+      const cross = dxL * (hp.y - sh.y) - dyL * (hp.x - sh.x); // signed: one side is toward the floor
+      const sgn = Math.abs(dxL) >= Math.abs(dyL) ? Math.sign(dxL) || 1 : Math.sign(dyL) || 1;
+      dev = Math.max(0, cross * sgn) / (Math.hypot(dxL, dyL) + 1e-6) / ppm;   // only BELOW the line is sag; a chest-lowering line is not sag
+    }
+    const getUp = fl ? (fl.t0 - samples[f.b].t) * kT : null;
+    const tFlight = fl ? (fl.t1 - fl.t0) * kT : null;
+    const h = tFlight !== null ? 9.81 * tFlight * tFlight / 8 : null;
+    const why = [];
+    if (!fl) why.push("no jump after the push-up");
+    else if (tFlight < 0.12) why.push("no real jump (flight too short)");
+    if (getUp !== null && getUp > 2.0) why.push(`slow transition (${getUp.toFixed(1)} s floor→air)`);
+    if (minElbow > 100) why.push("shallow push-up");
+    if (dev > 0.10) why.push(rowVariant === "knee" ? "hips piking over the knee line" : "hip sag in the plank");
+    return { f, fl, t: samples[f.a].t, minElbow, sag: dev, getUp, tFlight, h, variant: rowVariant,
+             cells: [`push-up ${minElbow.toFixed(0)}°${rowVariant === "knee" ? " ·knees" : ""}`,
+                     getUp !== null ? `→air ${getUp.toFixed(2)} s` : "→air —",
+                     tFlight !== null ? `flight ${(tFlight * 1000).toFixed(0)} ms · ${showIn(h * 100)}` : "no flight"],
+             compliant: !why.length, why: why.join(", ") };
+  });
+  for (const x of strayFlights)
+    rows.push({ f: null, fl: x, t: samples[x.a].t, minElbow: null, sag: null, getUp: null, tFlight: null, h: null,
+      cells: ["no push-up", `flight ${((x.t1 - x.t0) * kT * 1000).toFixed(0)} ms`],
+      compliant: false, why: "air with no push-up before it — not a full chain" });
+  rows.sort((a, b) => a.t - b.t);
+  const compliant = rows.filter(x => x.compliant);
+  const med_ = a => { const v = a.filter(Number.isFinite); return v.length ? med(v) : null; };
+  const elbowMed = med_(rows.map(r => r.minElbow)), getUpMed = med_(rows.map(r => r.getUp));
+  const flightMed = med_(rows.map(r => r.tFlight)), hMed = med_(rows.map(r => r.h));
+  const sagMed = med_(rows.map(r => r.sag));
+  const done = compliant.length;
+  /* The clip's position: the majority vote of the per-rep detections, then the
+     user's filter wins over it (the same contract as the Push-Up tab's Position). */
+  const measured = rows.filter(r => r.variant).length &&
+    rows.filter(r => r.variant === "knee").length * 2 > rows.filter(r => r.variant).length ? "knee" : "standard";
+  const variant = cfg.variant && cfg.variant !== "auto" ? cfg.variant : measured;
+
+  /* ---- scoring: both halves of the chain matter, and so does completing it ----
+     A component with NOTHING measured (e.g. jump-only clip: no floor phase to read
+     depth or line from) is left OUT of the average with its weight redistributed —
+     it must not score as if measured badly, and it must not earn free points either.
+     Chain completion still sees those reps as incomplete, which is the honest tax. */
+  const parts = [
+    ["Push-up depth", elbowMed === null ? null : Math.round(ramp(elbowMed, [[70, 100], [92, 96], [100, 82], [112, 52], [135, 26]])), .25],
+    ["Jump (flight)", hMed === null ? null : Math.round(ramp(hMed * 100, [[2, 25], [6, 58], [12, 84], [20, 100]])), .25],
+    ["Floor→air speed", getUpMed === null ? null : Math.round(ramp(getUpMed, [[0.3, 100], [1.2, 92], [2.0, 66], [3.0, 40]])), .25],
+    ["Plank line", sagMed === null ? null : Math.round(ramp(sagMed, [[0.03, 100], [0.06, 80], [0.10, 50], [0.16, 25]])), .15],
+    ["Chain completion", Math.round(done / rows.length * 100), .10]
+  ];
+  const subs = {};
+  for (const [k, v] of parts) subs[k] = v === null ? 0 : v;
+  const wSum = parts.reduce((t, [, v, w]) => t + (v === null ? 0 : w), 0) || 1;
+  const score = Math.round(parts.reduce((t, [, v, w]) => t + (v === null ? 0 : v * w), 0) / wSum);
+
+  const evT = rows.at(Math.floor(rows.length / 2))?.t ?? null;
+  const rep = {
+    mode: variant === "knee" ? "Burpee — knee variation (push-up + jump chain)" : "Burpee — push-up + jump chain",
+    score, subs,
+    metrics: [
+      ...trimMetrics(),
+      ["Chains attempted", String(rows.length), `${done} complete (${compliant.length ? `${compliant.filter(r => r.fl).length} with both halves clean` : "none fully clean"}) — see breakdown`],
+      ["Push-up position", variant === "knee" ? "Knee variation" : "Standard (toes)", cfg.variant === "auto" || !cfg.variant ? "auto-detected" : "user filter"],
+      ["Push-up depth (elbow @ bottom)", elbowMed !== null ? `${elbowMed.toFixed(0)}°` : "n/a", elbowMed !== null && elbowMed <= 100 ? "chest down ✓" : "shallow"],
+      ["Floor → air transition", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 1.2 ? "explosive ✓" : getUpMed !== null && getUpMed <= 2 ? "acceptable" : "grinding"],
+      ["Flight time", flightMed !== null ? `${(flightMed * 1000).toFixed(0)} ms` : "n/a", ""],
+      ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100) : "no flight detected"]
+    ],
+    reps: rows.map(r => ({ t: r.t, cells: r.cells, compliant: r.compliant, why: r.why }))
+  };
+  rep.perspective = [
+    { tier: "info", txt: `Burpee chain: floor phase → push-up → feet recovered → jump. ${rows.length} chain${rows.length === 1 ? "" : "s"} found, ${done} met all five rules (push-up to ~90°, transition under ~2 s, real flight, ${variant === "knee" ? "knee→hip→shoulder line" : "plank line"}, no missing link). This is the one mode that REQUIRES a mixed clip — it grades the transitions, so do not cut between exercises here.` },
+    { tier: "info", txt: "Flight time is timed with the SAME sub-frame interpolated events as the Jump tab (one shared timer across modes) — the same jump run through either tab yields the same flight time. Transitions are measured floor-phase-end to takeoff — the clock that burpee scoring actually rewards." },
+    ...(variant === "knee" ? [{ tier: "info", txt: "Knee variation: the floor phase is judged on the knee→hip→shoulder line and the arms move roughly 50–55% of bodyweight (standard ≈ 65%), so these chain counts don't compare directly against toes-back burpees. The jump half is graded exactly the same — the knee variation is a legitimate burpee, not a lesser one." }] : []),
+    ...(cfg.variant && cfg.variant !== "auto" && cfg.variant !== measured && rows.some(r => r.variant) ? [{ tier: "info", txt: `You filtered for ${cfg.variant === "knee" ? "on-the-knees" : "standard (toes)"} push-ups, but the clip mostly shows the ${measured === "knee" ? "knee variation" : "standard position"} — every rep was still judged against the line its own floor phase actually used, so the flags stay honest.` }] : [])
+  ];
+
+  const F = [];
+  const add = (level, area, tip, t = null) => F.push({ level, area, tip, t });
+  if (elbowMed !== null) {
+    if (elbowMed > 100) add("bad", "Push-up", `The chest is not going down — elbow only reaches ${elbowMed.toFixed(0)}°. Lead with the chest, elbows back at ~45°, until a fist clears the floor. Half reps build half results.`, evT);
+    else add("good", "Push-up", `Solid push-up depth (elbow ${elbowMed.toFixed(0)}°) — the hard half of the burpee is honest here.`, evT);
+  }
+  if (getUpMed !== null) {
+    if (getUpMed > 2) add("warn", "Transition", `${getUpMed.toFixed(1)} s from floor to takeoff — that is recovery, not a burpee. Feet recover with the hips low, then jump; think 'push, snap, fly'.`, evT);
+    else add("good", "Transition", `${getUpMed.toFixed(2)} s floor→air — the snap that makes burpees conditioning AND power.`, evT);
+  } else add("bad", "Transition", "No jump followed the floor work — that is a push-up, not a burpee. Finish the chain: recover the feet and leave the ground.", evT);
+  if (hMed !== null) {
+    if (hMed * 100 < 6) add("warn", "Jump", `Only ${showIn(hMed * 100)} of height off the floor — the legs are saved by the time the jump comes. Keep the hips low through the recovery so the countermovement is loaded.`, evT);
+    else add("good", "Jump", `${showIn(hMed * 100)} of jump height at the end of a burpee is real posterior-chain power under fatigue.`, evT);
+  }
+  if (sagMed !== null && sagMed > 0.10) add("warn", "Plank line", variant === "knee"
+    ? `Hips push ${showIn(sagMed * 100)} above the knee→shoulder line — the pike replaces the push-up. The knee→hip→shoulder line should stay straight and lower as one piece; brace the abs and drop the chest, not the hips.`
+    : `Hips sag ${showIn(sagMed * 100)} below the shoulder→ankle line — the core quits mid-chain. Brace before the drop, squeeze glutes at the bottom.`, evT);
+  const missing = rows.filter(r => !r.compliant && /no jump|air with no/.test(r.why)).length;
+  if (missing) add("warn", "Chain completion", `${missing} of ${rows.length} chains skipped a link — each is listed in the breakdown with what is missing. A burpee with the jump removed is a different exercise; the score should not pretend otherwise.`, evT);
+  add("info", "Programming", `Burpee sets: 5×10 with 60 s rest for work capacity, 10×3 max-speed with 45 s rest for power — the transition time is the metric to watch across sessions (history saves it).`, null);
+  if (variant === "knee") add("info", "Progression", `Knee burpees are the right regression while the push-up line drifts — progress by doing the first rep of each set with toes back, then finish on knees, and grow the toes-back count weekly. The transition and jump are already trained at full value here.`, null);
+  rep.feedback = F;
+  return rep;
+}
+
+/* =========================================================
    PUSH-UP ANALYSIS
 ========================================================= */
 function analyzePushUp(samples, cfg) {
   const n = samples.length;
   if (n < 15) throw "Not enough data — record at least 3 full push-up reps.";
-  const ppm = bodyScale(samples, cfg.heightCm);
+  let ppm = bodyScale(samples, cfg.heightCm);
 
-  const elbowL = smooth(perFrame(samples, p => ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI])), 5);
-  const elbowR = smooth(perFrame(samples, p => ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])), 5);
-  const elbow = elbowL.map((e, i) => (e + elbowR[i]) / 2);
+  let elbowL = smooth(perFrame(samples, p => ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI])), 5);
+  let elbowR = smooth(perFrame(samples, p => ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])), 5);
+  let elbow = elbowL.map((e, i) => (e + elbowR[i]) / 2);
   const bodyH = cfg.heightCm / 100;
 
   // rep cycles: top >150°, bottom <110°
@@ -921,18 +1689,76 @@ function analyzePushUp(samples, cfg) {
   const reps = Math.min(bottoms.length, Math.max(0, tops.length - (tops[0] < (bottoms[0] ?? 1e9) ? 1 : 0)));
   if (bottoms.length === 0) throw "No push-up reps detected — lower until elbows pass 90° and keep the whole body in frame.";
 
-  // plank quality: hip deviation from shoulder→ankle line at bottoms
+  /* ---- Landmark cleanup: hands, feet and knees do not move in a push-up set ----
+     MediaPipe routinely loses floor-level landmarks — the wrist snaps to the moving
+     head (from the side, the face sits right above the hands), and a drifting ankle
+     corrupts the body line and the pixel scale. But hands, feet and knees are static
+     through a set, so anchor each contact landmark to its median position over the
+     rep frames and snap any excursion beyond ~10 cm back to the anchor. Frames
+     outside the reps (the standing pads) are left untouched, and the scale, elbow
+     angles and everything downstream are then recomputed on the cleaned landmarks. */
+  {
+    const repFr = [...new Set(bottoms.concat(tops))];
+    const anchor = (idx, tol) => {
+      const a = { x: med(repFr.map(i => samples[i].pts[idx].x)), y: med(repFr.map(i => samples[i].pts[idx].y)) };
+      for (const i of repFr) {
+        const p = samples[i].pts[idx];
+        if (dist(p, a) > tol) samples[i].pts[idx] = { ...p, x: a.x, y: a.y };
+      }
+    };
+    const tol = 0.10 * ppm;
+    for (const i of [LM.L_WRI, LM.R_WRI, LM.L_ANK, LM.R_ANK, LM.L_HEE, LM.R_HEE, LM.L_KNE, LM.R_KNE]) anchor(i, tol);
+    ppm = bodyScale(samples, cfg.heightCm);   // re-scale with the cleaned feet
+    elbowL = smooth(perFrame(samples, p => ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI])), 5);
+    elbowR = smooth(perFrame(samples, p => ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])), 5);
+    elbow = elbowL.map((e, i) => (e + elbowR[i]) / 2);
+  }
+
+  /* ---- Push-up position: standard (toes) vs knee variation ----
+     The knee variation holds the hip-knee-ankle sharply bent and unchanging while the
+     torso stays horizontal; standard keeps the legs straight. The body is always
+     MEASURED on the posture it actually holds — the Position filter decides whether
+     the clip is accepted and how the rep is labelled/coached, not what the geometry
+     reads — so a knee push-up never gets flagged for a "broken" ankle-hip line. */
+  const knL = smooth(perFrame(samples, p => ang(p[LM.L_HIP], p[LM.L_KNE], p[LM.L_ANK])), 5);
+  const knR = smooth(perFrame(samples, p => ang(p[LM.R_HIP], p[LM.R_KNE], p[LM.R_ANK])), 5);
+  const kn = knL.map((a, i) => (a + knR[i]) / 2);
+  const knMed = med(kn);
+  const torsoFlat = med(bottoms.map(i => {
+    const p = samples[i].pts;
+    return Math.abs(mid(p[LM.L_SHO], p[LM.R_SHO]).y - mid(p[LM.L_HIP], p[LM.R_HIP]).y) / ppm;
+  })) < 0.25;                                    // shoulder↔hip vertical offset: plank ~0.1 m, standing > 0.45 m
+  /* Clearance of the knees above the floor, which is read from the planted hands and
+     toes. Decisive and angle-independent: knee position ≈ 0–5 cm, a straight-plank
+     push-up floats the knees 15–30 cm off the floor — and unlike the knee angle it
+     is not distorted when the athlete works on her toes. */
+  const kneeClear = med(bottoms.map(i => {
+    const p = samples[i].pts;
+    const floorY = Math.max(...[LM.L_WRI, LM.R_WRI, LM.L_HEE, LM.R_HEE, LM.L_FOO, LM.R_FOO, LM.L_KNE, LM.R_KNE].map(k => p[k].y));
+    return (floorY - mid(p[LM.L_KNE], p[LM.R_KNE]).y) / ppm;
+  }));
+  const votes = [(knMed < 140), (kneeClear < 0.07), torsoFlat].filter(Boolean).length;
+  const measured = votes >= 2 ? "knee" : "standard";   // 2 of 3 cues decide: bent knee, knee on floor, level torso
+  const variant = (cfg.variant && cfg.variant !== "auto") ? cfg.variant : measured;
+  if (variant === "knee" && votes === 0 && knMed > 150)
+    throw "No knee push-ups detected in this clip — the legs stayed straight throughout. Switch Position to 'Auto-detect' or 'Standard (toes)' and press Analyze again.";
+
+  // plank quality: hip deviation from shoulder→support line at bottoms
+  // (support point = ankle for standard, the knee for the knee variation)
   const sags = bottoms.map(i => {
-    const p = samples[i].pts, sh = mid(p[LM.L_SHO], p[LM.R_SHO]), an = mid(p[LM.L_ANK], p[LM.R_ANK]), hp = mid(p[LM.L_HIP], p[LM.R_HIP]);
+    const p = samples[i].pts, sh = mid(p[LM.L_SHO], p[LM.R_SHO]), hp = mid(p[LM.L_HIP], p[LM.R_HIP]);
+    const an = measured === "knee" ? mid(p[LM.L_KNE], p[LM.R_KNE]) : mid(p[LM.L_ANK], p[LM.R_ANK]);
     const L = dist(sh, an); if (L < 1) return 0;
     const t = Math.max(0, Math.min(1, ((hp.x - sh.x) * (an.x - sh.x) + (hp.y - sh.y) * (an.y - sh.y)) / (L * L)));
     const proj = { x: sh.x + t * (an.x - sh.x), y: sh.y + t * (an.y - sh.y) };
     return (dist(hp, proj) / ppm); // meters of deviation
   });
   const hipLine = med(sags); // <0.04 great
+  const lineName = measured === "knee" ? "Shoulder-hip-knee" : "Shoulder-hip-ankle";
   const bodyAng = bottoms.map(i => {
     const p = samples[i].pts;
-    return ang(mid(p[LM.L_SHO], p[LM.R_SHO]), mid(p[LM.L_HIP], p[LM.R_HIP]), mid(p[LM.L_ANK], p[LM.R_ANK]));
+    const sup = measured === "knee" ? mid(p[LM.L_KNE], p[LM.R_KNE]) : mid(p[LM.L_ANK], p[LM.R_ANK]);
+    return ang(mid(p[LM.L_SHO], p[LM.R_SHO]), mid(p[LM.L_HIP], p[LM.R_HIP]), sup);
   });
   const minBodyAng = Math.min(...bodyAng);
 
@@ -955,11 +1781,11 @@ function analyzePushUp(samples, cfg) {
     return (wr.x - sh.x) / ppm * 100;
   }));
 
-  const depthScore = depthMed <= 85 ? 100 : depthMed <= 100 ? 85 : depthMed <= 120 ? 55 : 25;
-  const plankScore = hipLine < 0.035 && minBodyAng > 160 ? 100 : hipLine < 0.06 ? 75 : hipLine < 0.1 ? 50 : 25;
+  const depthScore = ramp(depthMed, [[70, 100], [92, 96], [100, 82], [112, 52], [135, 26]]);
+  const plankScore = ramp(hipLine - (minBodyAng > 160 ? 0 : 0.015), [[0.02, 100], [0.045, 82], [0.07, 60], [0.11, 32], [0.16, 20]]);
   const symScore = clamp01(1 - symmetry / 25) * 100;
-  const lockScore = topMed > 165 ? 100 : topMed > 145 ? 70 : 40;
-  const tempoScore = tempo === null ? 80 : (tempo > 0.8 && tempo < 5) ? 100 : tempo <= 0.8 ? 55 : 75;
+  const lockScore = ramp(topMed, [[130, 40], [150, 68], [167, 100]]);
+  const tempoScore = tempo === null ? 80 : ramp(tempo, [[0.3, 50], [0.75, 70], [1.1, 100], [4.6, 100], [6, 80], [9, 70]]);
 
   const subs = {
     "Depth (elbow @ bottom)": Math.round(depthScore),
@@ -970,19 +1796,33 @@ function analyzePushUp(samples, cfg) {
   };
   const score = Math.round(depthScore*.3 + plankScore*.3 + lockScore*.15 + symScore*.15 + tempoScore*.1);
 
+  /* Task 7 — every repetition judged on its own: evidence cells, the rule it
+     missed if rejected, and its frame for the ▶ link. Nothing is dropped. */
+  const repsArr = bottoms.map((i, k) => {
+    const tempoK = k ? (samples[i].t - samples[bottoms[k - 1]].t) * kT : null;
+    const sagK = sags[k], elb = elbow[i];
+    const bad = [];
+    if (sagK > 0.1) bad.push("hip sag");
+    if (tempoK !== null && tempoK < 0.8) bad.push("bounce tempo");
+    if (elb > 100) bad.push("shallow depth");
+    return { t: samples[i].t, cells: [`elbow ${elb.toFixed(0)}°`, `sag ${showIn(sagK * 100, 1)}`, tempoK !== null ? `${tempoK.toFixed(2)} s/rep` : "—"], compliant: !bad.length, why: bad.join(", ") };
+  });
+  const compliantN = repsArr.filter(x => x.compliant).length;
   const repN = Math.max(bottoms.length, 1);
-  const totalWork = repN * cfg.bodyweightKg * 9.81 * 0.72 * 0.65; // chest travel ~0.65 of shoulder height factor
+  const supportFrac = measured === "knee" ? 0.55 : 0.72; // share of bodyweight the arms move
+  const totalWork = repN * cfg.bodyweightKg * 9.81 * supportFrac * 0.65; // chest travel ~0.65 of shoulder height factor
   const minutes = (samples.at(-1).t - samples[0].t) * kT / 60;
 
   const rep = {
-    mode: "Push-up form", score, subs,
+    mode: measured === "knee" ? "Push-up form — knee variation" : "Push-up form", score, subs,
     metrics: [
       ...trimMetrics(),
-      ["Reps detected", String(repN), ""],
+      ["Position", measured === "knee" ? "Knee variation" : "Standard (toes)", cfg.variant === "auto" ? "auto-detected" : "user filter"],
+      ["Reps detected", String(repN), `${compliantN} met the form rules` + (compliantN < repN ? " — see breakdown" : "")],
       ["Elbow angle @ bottom", `${depthMed.toFixed(0)}°`, depthMed <= 90 ? "full ROM ✓" : "not quite 90°"],
       ["Elbow angle @ top", `${topMed.toFixed(0)}°`, topMed > 165 ? "full lockout ✓" : ""],
       ["Hip line deviation", showIn(hipLine * 100, 1), hipLine < 0.04 ? "rigid plank" : "sag/pike detected"],
-      ["Shoulder-hip-ankle angle @ bottom", `${minBodyAng.toFixed(0)}°`, "target 170–180°"],
+      [`${lineName} angle @ bottom`, `${minBodyAng.toFixed(0)}°`, "target 170–180°"],
       ["L/R elbow asymmetry", `${symmetry.toFixed(0)}°`, ""],
       ["Rep tempo", tempo ? `${tempo.toFixed(2)} s/rep` : "n/a", ""],
       ["Hand vs shoulder offset", showIn(handOff, 1), "front-view only — see note"],
@@ -990,12 +1830,23 @@ function analyzePushUp(samples, cfg) {
     ]
   };
 
-  rep.perspective = pushPerspective(repN, depthMed, cfg);
-  rep.feedback = pushFeedback({ depthMed, hipLine, minBodyAng, symmetry, tempo, topMed, handOff, repN, score, cfg });
+  rep.perspective = pushPerspective(repN, depthMed, cfg, measured);
+  /* Task 5 — cue→evidence timestamps: the sag cue points at the worst-sag rep,
+     depth/tempo cues at a mid-set bottom, lockout at a top. */
+  const evT = {
+    bottomT: samples[bottoms[Math.floor(bottoms.length / 2)]].t,
+    sagT: samples[bottoms[sags.indexOf(Math.max(...sags))]].t,
+    topT: tops.length ? samples[tops[Math.floor(tops.length / 2)]].t : null
+  };
+  rep.ev = evT;
+  rep.feedback = pushFeedback({ depthMed, hipLine, minBodyAng, symmetry, tempo, topMed, handOff, repN, score, cfg, measured, variant, lineName });
+  const AREA_T = { Depth: evT.bottomT, "Body line": evT.sagT, Lockout: evT.topT, Tempo: evT.bottomT, Symmetry: evT.bottomT };
+  rep.feedback.forEach(f => { if (f.t === undefined) f.t = AREA_T[f.area] ?? null; });
+  rep.reps = repsArr;
   return rep;
 }
 
-function pushPerspective(reps, depth, cfg) {
+function pushPerspective(reps, depth, cfg, variant = "standard") {
   const rows = [];
   const fit = {
     beginner: "average untrained adult manages 5–10 half-depth push-ups",
@@ -1004,7 +1855,8 @@ function pushPerspective(reps, depth, cfg) {
     elite: "military/elite fitness standards: 60–100+ in a set"
   };
   rows.push({ tier: "info", txt: `Benchmark — ${fit[cfg.level]}. You performed ${reps} detected rep(s)${depth > 90 ? " (not yet full depth)" : " at full depth — the depth is what separates a 'push-up' from a *training* push-up"}.` });
-  rows.push({ tier: "info", txt: `Perspective for the average person: push-up capacity is one of the strongest simple markers of cardiovascular & functional fitness on record (a 2019 Harvard study: men doing 40+ push-ups had dramatically lower cardiac-event risk). It's also the safest upper-body exercise you can do anywhere.` });
+  if (variant === "knee") rows.push({ tier: "info", txt: `The knee variation loads the arms with roughly 50–55% of bodyweight (standard ≈ 65%), so knee-rep counts don't compare directly against toes-back standards — grade the position on how rigid the knee→hip→shoulder line stays, not on the number.` });
+  else rows.push({ tier: "info", txt: `Perspective for the average person: push-up capacity is one of the strongest simple markers of cardiovascular & functional fitness on record (a 2019 Harvard study: men doing 40+ push-ups had dramatically lower cardiac-event risk). It's also the safest upper-body exercise you can do anywhere.` });
   rows.push({ tier: "info", txt: `For lifters: full-ROM push-ups build the scapular control and lower-back bracing that carry into bench press and overhead press. Quality reps with a rigid plank beat double the sloppy count.` });
   return rows;
 }
@@ -1012,15 +1864,26 @@ function pushPerspective(reps, depth, cfg) {
 function pushFeedback(m) {
   const F = [];
   const add = (level, area, tip) => F.push({ level, area, tip });
+  const knee = m.measured === "knee";
+
+  if (m.cfg.variant === "standard" && knee)
+    add("info", "Position", `You filtered for Standard (toes), but this clip shows the knee variation — the body line was still measured against the knee→shoulder line so the flags stay honest. Switch Position to Auto (or Knee) if that matches what you did.`);
+  if (m.cfg.variant === "knee" && !knee)
+    add("info", "Position", `You filtered for the knee variation, but the legs look straight through this clip — it was analyzed as standard. Re-check the video, or switch Position to Auto.`);
+
   if (m.depthMed > 110) add("bad", "Depth", `You stopped ${Math.round(m.depthMed - 90)}° short of 90° elbow. Lower until your chest is a fist off the floor — half reps build half muscle. If you can't hold depth with a flat back, do incline push-ups on a bench/chair and progress down weekly.`);
   else if (m.depthMed > 90) add("ok", "Depth", `Close — bottom elbow angle ${m.depthMed.toFixed(0)}°, a few degrees shy of parallel-upper-arm. One more centimetre per week and you'll pass the 90° mark.`);
   else add("good", "Depth", `Full depth (${m.depthMed.toFixed(0)}° elbows) — chest to fist-height is exactly right; that's where the pec stretch and growth live.`);
 
-  if (m.hipLine > 0.1) add("bad", "Body line", `Hips dropped ${showIn(m.hipLine * 100, 1)} out of the shoulder-ankle line — that's a 'banana back'. Every sag rep is lumbar spine taking load the arms should. Fix: squeeze glutes HARD, brace abs, and shrink the set — a 6-rep plank-perfect set beats 20 saggy ones. Regress to knee push-ups until the line holds.`);
+  if (m.hipLine > 0.1) add("bad", "Body line", knee
+    ? `Hips dropped ${showIn(m.hipLine * 100, 1)} below the shoulder-knee line — the pelvis collapsed under the brace, and the lumbar spine takes load the arms should. Fix: squeeze glutes HARD, brace abs like you're about to be punched, and shrink the set — 6 reps with the knee→hip→shoulder line locked beat 20 saggy ones.`
+    : `Hips dropped ${showIn(m.hipLine * 100, 1)} out of the shoulder-ankle line — that's a 'banana back'. Every sag rep is lumbar spine taking load the arms should. Fix: squeeze glutes HARD, brace abs, and shrink the set — a 6-rep plank-perfect set beats 20 saggy ones. Regress to knee push-ups until the line holds.`);
   else if (m.hipLine > 0.04) add("warn", "Body line", `Slight hip drift (${showIn(m.hipLine * 100, 1)}). Usually the first sign the core is fatiguing — end the set when the drift appears, or do 3 shorter sets.`);
-  else add("good", "Body line", `Textbook plank: hip deviation only ${showIn(m.hipLine * 100, 1)}. Ear-shoulder-hip-ankle stayed a straight line — that rigidity is the whole point of the push-up.`);
+  else add("good", "Body line", knee
+    ? `Clean knee-position plank: hip deviation only ${showIn(m.hipLine * 100, 1)}. Knee-hip-shoulder stayed one straight line — that rigidity is exactly what the knee variation is meant to train.`
+    : `Textbook plank: hip deviation only ${showIn(m.hipLine * 100, 1)}. Ear-shoulder-hip-ankle stayed a straight line — that rigidity is the whole point of the push-up.`);
 
-  if (m.minBodyAng < 150) add("warn", "Body line", `Shoulder-hip-ankle angle closed to ${m.minBodyAng.toFixed(0)}° at the bottom (hip pike or sag). Target a rigid 170–180°.`);
+  if (m.minBodyAng < 150) add("warn", "Body line", `${m.lineName} angle closed to ${m.minBodyAng.toFixed(0)}° at the bottom (hip pike or sag). Target a rigid 170–180°.`);
 
   if (m.topMed < 145) add("ok", "Lockout", `You didn't reach full elbow lockout at the top (${m.topMed.toFixed(0)}°). Push the floor away until arms click straight and shoulders round slightly forward — full lockout completes the serratus work.`);
 
@@ -1032,7 +1895,12 @@ function pushFeedback(m) {
 
   add("info", "Hand & head position", `Hand offset read ${showIn(m.handOff, 1)} from the shoulder line (only meaningful on a front-view clip; side-view can't judge it). Rule of thumb: hands just outside shoulder width, fingers forward, thumbs near chest-line. Head neutral — eyes on a spot ~12 in ahead of your hands, chin tucked slightly; don't drop the head toward the floor or crane the neck forward.`);
   add("info", "Elbow path", `Keep elbows at ~20–45° from the torso (arrow shape). Flaring to a 'T' loads the shoulder capsule; this camera can check your sagittal plane, film a front clip to audit elbow flare.`);
-  if (m.score < 70) add("info", "Programming", `Progression: 4 sets of your perfect-rep count (stop the set the moment form breaks), 3×/week; retest with this app in 3 weeks — add load via backpack once you clear 20 strict reps.`);
+  if (knee) {
+    if (m.score >= 80 && m.hipLine < 0.04) add("info", "Programming", `The knee line is locked in (${m.score}/100) — that's the signal to progress: start each set with 1–2 standard toes-back reps, then finish the set on knees, and grow the toes-back count weekly. Keep the hips braced the whole way.`);
+    else if (m.score < 70) add("info", "Programming", `Progression: 4 sets of your perfect-rep count on knees (stop the set the moment the hip line drifts), 3×/week; retest with this app in 3 weeks — the goal is a rigid knee→hip→shoulder line before adding toes-back reps.`);
+    else add("info", "Programming", `Solid knee work (${m.score}/100). Tighten the last few reps — end each set one rep before the hip line drifts, 4 sets 3×/week, and retest in 3 weeks.`);
+  }
+  else if (m.score < 70) add("info", "Programming", `Progression: 4 sets of your perfect-rep count (stop the set the moment form breaks), 3×/week; retest with this app in 3 weeks — add load via backpack once you clear 20 strict reps.`);
   else add("info", "Programming", `Form is solid (${m.score}/100). Next level: deficit push-ups (hands on blocks, +2–3 in depth), 3-sec eccentric, or weighted vest 3×8 — then come back and see the numbers hold.`);
   return F;
 }
@@ -1048,11 +1916,107 @@ function setProgress(p, txt) {
 }
 const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = bad ? "#ff6b6b" : ""; };
 
+/* =========================================================
+   SESSION HISTORY — Task 6 (local provenance, trends)
+   Sessions save to localStorage on this device only — the app still
+   uploads nothing. Every entry carries the full setup (view, position
+   filter, calibration, fps, model & app version) so a later comparison
+   can disclose when the sessions were NOT equivalent.
+========================================================= */
+const SESSIONS_KEY = "jumplab.sessions.v1";
+let videoName = null;   // file name of the loaded clip — identifies repeat runs of the same video
+/* Pose-data cache: the expensive pass is landmarking, not arithmetic. Re-analyzing
+   the same clip with the same capture settings reuses the landmarks already
+   tracked, so pressing Analyze twice CANNOT produce two different scores — the
+   inconsistency came from re-tracking the clip afresh every press, and decoder
+   timing makes two trackers differ by pixels. A fresh capture stays available:
+   tick "Re-track pose". */
+let poseCache = null;   // { key, samples, info }
+const loadSessions = () => { try { return JSON.parse(localStorage.getItem(SESSIONS_KEY)) || []; } catch { return []; } };
+const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", app: "app version" };
+function provDiffs(a, b) {
+  return Object.keys(PROV_LABEL)
+    .filter(k => (a?.[k] ?? null) !== (b?.[k] ?? null))
+    .map(k => `${PROV_LABEL[k]}: ${b?.[k] ?? "?"} → ${a?.[k] ?? "?"}`);
+}
+function currentProv() {
+  return {
+    app: APP_VERSION, model: MODEL_NAME,
+    view: lastCfg?.view ?? null, variant: lastCfg?.variant ?? null, level: lastCfg?.level ?? null,
+    viewDet: lastCfg?.viewDetected ?? null,
+    sport: lastCfg?.sport ?? null, heightCm: lastCfg ? Math.round(lastCfg.heightCm) : null,
+    bwLb: lastCfg ? Math.round(kgToLb(lastCfg.bodyweightKg)) : null,
+    fpsSrc: samplesInfo?.source ?? null, fpsEff: samplesInfo?.effective ?? null
+  };
+}
+function saveSession(rep) {
+  const rec = {
+    id: Date.now(), date: new Date().toLocaleString(), mode: rep.mode, score: rep.score,
+    file: videoName,   // repeat-run matching for the Run stability readout
+    /* Sub-scores are stored, not just the composite: when two runs of (what the
+       user believes is) the same set disagree, the composite delta is useless —
+       what matters is WHICH component moved and by how much. Without this the
+       evidence is thrown away and the disagreement can never be diagnosed. */
+    subs: rep.subs,
+    reps: Array.isArray(rep.reps) ? rep.reps.length : null,
+    key: rep.metrics
+      .filter(([k]) => /^(Jump height \(scored\)|Height A|Height B|Position|Reps detected|Elbow angle @ bottom|Hip line deviation|Knee angle @ bottom|Descent time)/.test(k))
+      .slice(0, 4).map(([k, v]) => `${k}: ${v}`),
+    prov: currentProv()
+  };
+  const s = loadSessions();
+  s.push(rec);
+  try { localStorage.setItem(SESSIONS_KEY, JSON.stringify(s.slice(-60))); } catch { /* storage blocked or full — history is optional, analysis is not */ }
+}
+function renderHistory(rep) {
+  const box = $("historyList");
+  const s = loadSessions().filter(x => x.mode === rep.mode).slice(-10).reverse();
+  if (s.length <= 1) {
+    box.innerHTML = `<p class="note">This session saved. Once you have two sessions of the same test on this device, they appear here with score deltas and any setup differences between them.</p>`;
+    return;
+  }
+  box.innerHTML = s.map((x, i) => {
+    if (i === 0) return `<div class="histrow"><span class="hdate">${x.date}</span><span class="hscore">${x.score}</span><b>this session</b><span class="hkey">${(x.key || []).join(" · ")}</span></div>`;
+    const d = s[0].score - x.score;                       // today minus that older session
+    const diffs = provDiffs(s[0].prov, x.prov);
+    return `<div class="histrow"><span class="hdate">${x.date}</span><span class="hscore">${x.score}</span>` +
+      `<span class="${d >= 0 ? "hdelta-up" : "hdelta-down"}">${d >= 0 ? "+" : ""}${d} since then</span>` +
+      `<span class="hkey">${(x.key || []).join(" · ")}</span>` +
+      (diffs.length ? `<span class="hsetup">⚠ setup differs — ${diffs.join(" · ")} — score change is indicative only</span>` : "") +
+      /* The composite delta is a headline, not a diagnosis. When two runs disagree,
+         the components that MOVED are the whole story — showing them turns "why is
+         it 25 points off?" into "Depth dropped 100→62 because the second clip has
+         one shallower rep". Every big disagreement is a specific component moving,
+         and this makes the app name it instead of guessing. */
+      subDiff(s[0], x) +
+      `</div>`;
+  }).join("");
+}
+/* Per-component delta between the current session (a) and a stored one (b). */
+function subDiff(a, b) {
+  if (!a.subs || !b.subs) return "";                       // sessions saved before sub-scores were stored
+  const rows = [];
+  for (const k of new Set([...Object.keys(a.subs), ...Object.keys(b.subs)])) {
+    const va = a.subs[k], vb = b.subs[k];
+    if (va === undefined || vb === undefined) { rows.push(`<span class="subd">${k}: ${vb ?? "—"} → ${va ?? "—"} (component differs — view or protocol changed)</span>`); continue; }
+    const dd = va - vb;
+    if (dd) rows.push(`<span class="subd ${dd > 0 ? "up" : "down"}">${k}: ${vb} → ${va} (${dd > 0 ? "+" : ""}${dd})</span>`);
+  }
+  const repD = (a.reps ?? 0) - (b.reps ?? 0);
+  if (a.reps != null && b.reps != null && repD) rows.push(`<span class="subd ${repD > 0 ? "up" : "down"}">reps counted: ${b.reps} → ${a.reps} (${repD > 0 ? "+" : ""}${repD})</span>`);
+  if (!rows.length) return `<span class="subd">components identical — a composite move this size did NOT come from the sub-scores (check rep count and provenance)</span>`;
+  return `<div class="subdiff">vs then: ${rows.join("  ")}</div>`;
+}
+$("clearHistBtn").onclick = () => {
+  localStorage.removeItem(SESSIONS_KEY);
+  if (lastReport) renderHistory(lastReport);
+  status("Session history cleared.");
+};
+
 function renderReport(rep) {
   $("results").classList.remove("hidden");
   $("scoreBig").textContent = rep.score;
-  const grade = rep.score >= 90 ? "S — Elite mechanics" : rep.score >= 80 ? "A — Excellent" : rep.score >= 70 ? "B — Good, fine-tune below" : rep.score >= 55 ? "C — Fair, fix priority items" : "D — Rebuild the pattern";
-  $("gradeLabel").textContent = `${rep.mode} · ${grade}`;
+  $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
   $("scoreSummary").textContent = `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
 
   $("subscores").innerHTML = Object.entries(rep.subs).map(([k, v]) =>
@@ -1064,41 +2028,313 @@ function renderReport(rep) {
   $("metrics").innerHTML = rep.metrics.map(([k, v, note]) =>
     `<div class="metric"><div class="mk">${k}</div><div class="mv">${v}</div><div class="mn">${note || "&nbsp;"}</div></div>`).join("");
 
+  /* Run stability — the pipeline is not bit-identical between runs: the decoder
+     hands over slightly different frames and the frame-to-frame tracker follows
+     them slightly differently, so the same clip can score a few points apart.
+     Rather than promise precision, the app MEASURES its own spread on the video
+     you keep re-running and says what a real change has to clear. */
+  if (videoName) {
+    const prov0 = currentProv();
+    const prior = loadSessions()
+      .filter(x => x.mode === rep.mode && x.file === videoName &&
+        provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0)
+      .slice(-4);
+    if (prior.length) {
+      const scores = [...prior.map(x => x.score), rep.score];
+      const spread = Math.max(...scores) - Math.min(...scores);
+      rep.feedback.push({ level: "info", area: "Run stability", t: null,
+        tip: `Analysis ${scores.length} of this exact clip in this exact setup: ${scores.join(" / ")}. Re-runs on reused pose data are identical by design; a spread like this comes from independent captures (tick \u21bb Re-track pose), where decoder timing and the frame-to-frame tracker differ by pixels. Until a change between sessions clears about ${Math.max(4, spread + 1)} points, treat it as measurement noise — confirm with a re-track or a fresh clip before believing a trend that small.` });
+    }
+  }
+
   const ico = { good: "🟢", ok: "🟡", warn: "⚠️", bad: "🔴", info: "💡" };
-  $("feedback").innerHTML = rep.feedback.map(f =>
-    `<div class="fb ${f.level}"><div class="fbh">${ico[f.level]} <b>${f.area}</b></div><div>${f.tip}</div></div>`).join("");
+  /* Task 5 — shared frame seeker: pause on the cue's frame with overlay drawn. */
+  const seekTo = t => {
+    const tt = Math.max(0, t);
+    srcVideo.pause();
+    srcVideo.currentTime = tt;
+    drawOverlayAt(tt);
+    $("videoWrap").scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  /* Task 7 — per-repetition evidence table, every row seeking to its rep. */
+  const rp = $("repPanel"), rt = $("repTable");
+  if (Array.isArray(rep.reps) && rep.reps.length) {
+    rp.classList.remove("hidden");
+    rt.innerHTML = rep.reps.map((x, k) =>
+      `<div class="reprow"><button class="seekbtn" data-t="${(+x.t).toFixed(3)}">▶ rep ${k + 1}</button>` +
+      `<span class="repcell">${(+x.t).toFixed(2)} s${x.scored ? " · scored" : ""}</span>` +
+      x.cells.map(c => `<span class="repcell">${c}</span>`).join("") +
+      (x.compliant ? `<span class="repok">✓ form rules met</span>` : `<span class="repno">✗ rejected — ${x.why}</span>`) +
+      `</div>`).join("");
+    rt.querySelectorAll(".seekbtn").forEach(b => b.onclick = () => seekTo(+b.dataset.t));
+  } else rp.classList.add("hidden");
+
+  /* Task 5 — one cue is the priority: the earliest breakdown. Cues that know
+     their event frame get a ▶ button that pauses the video on that frame. */
+  const firstBad = rep.feedback.findIndex(f => f.level === "bad");
+  $("feedback").innerHTML = rep.feedback.map((f, i) => {
+    const seek = Number.isFinite(f.t) ? `<button class="seekbtn" data-t="${f.t.toFixed(3)}">▶ show frame</button>` : "";
+    const prio = i === firstBad ? `<span class="prio">priority — fix this first</span>` : "";
+    return `<div class="fb ${f.level}"><div class="fbh">${ico[f.level]} <b>${f.area}</b> ${prio}${seek}</div><div>${f.tip}</div></div>`;
+  }).join("");
+  $("feedback").querySelectorAll(".seekbtn").forEach(b => b.onclick = () => seekTo(+b.dataset.t));
+
+  saveSession(rep);          // Task 6 — local history with full setup provenance
+  renderHistory(rep);
 
   $("results").scrollIntoView({ behavior: "smooth" });
 }
 
 /* skeleton overlay synced to playback */
+function paintSkeleton(ctx, p) {
+  const pairs = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,11],[0,12],[0,7],[0,8]];
+  ctx.lineWidth = 3;
+  for (const [a, b] of pairs) {
+    if (p[a].v < 0.3 || p[b].v < 0.3) continue;
+    ctx.strokeStyle = (a+b) % 2 ? "#4ade80" : "#38bdf8";
+    ctx.beginPath(); ctx.moveTo(p[a].x, p[a].y); ctx.lineTo(p[b].x, p[b].y); ctx.stroke();
+  }
+  for (const pt of p.slice(11)) {
+    if (pt.v < 0.3) continue;
+    ctx.fillStyle = "#fbbf24";
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, 4, 0, 7); ctx.fill();
+  }
+}
+function nearestSample(t) {
+  let best = samples[0];
+  for (const s of samples) if (Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
+  return best;
+}
 function drawOverlayAt(t) {
   if (!samples.length || !srcVideo.videoWidth) return;
   if (overlay.width !== srcVideo.videoWidth) { overlay.width = srcVideo.videoWidth; overlay.height = srcVideo.videoHeight; }
   octx.clearRect(0, 0, overlay.width, overlay.height);
-  let best = samples[0];
-  for (const s of samples) if (Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
-  const p = best.pts;
-  const pairs = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,11],[0,12],[0,7],[0,8]];
-  octx.lineWidth = 3;
-  for (const [a, b] of pairs) {
-    if (p[a].v < 0.3 || p[b].v < 0.3) continue;
-    octx.strokeStyle = (a+b) % 2 ? "#4ade80" : "#38bdf8";
-    octx.beginPath(); octx.moveTo(p[a].x, p[a].y); octx.lineTo(p[b].x, p[b].y); octx.stroke();
-  }
-  for (const pt of p.slice(11)) {
-    if (pt.v < 0.3) continue;
-    octx.fillStyle = "#fbbf24";
-    octx.beginPath(); octx.arc(pt.x, pt.y, 4, 0, 7); octx.fill();
-  }
+  paintSkeleton(octx, nearestSample(t).pts);
 }
 srcVideo.addEventListener("timeupdate", () => {
   const w = samplesInfo?.trim;
   // play just the analyzed window: wrap around at its end, never yank a paused scrub
+  // (skipped while the clip exporter owns the playhead)
+  if (clipRecording) return;
   if (w && !srcVideo.paused && srcVideo.currentTime > w.to) srcVideo.currentTime = w.from;
   overlay.classList.remove("hidden");
   drawOverlayAt(srcVideo.currentTime);
 });
+
+/* Vertical (9:16) crop that FOLLOWS the subject — for phone viewing. Per analyzed
+   frame, take the visible-landmark bounding box, pad it so headroom at the top of
+   a jump is included, expand to 9:16, keep it inside the source frame, then smooth
+   center and size over ~0.25 s so the crop glides instead of jittering. The crop
+   is computed from every sampled frame at once, so it can look ahead — real
+   camera operators do the same, which is why their pans start before the move. */
+function subjectCrops(samples, vw, vh) {
+  const AR = 9 / 16;
+  const raw = samples.map(s => {
+    const pts = s.pts.filter(p => p && p.v > 0.3);
+    if (pts.length < 4) return { cx: vw / 2, cy: vh / 2, h: vh };
+    const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+    const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
+    // height fits the subject with a fifth of slack; width is then fixed by 9:16,
+    // so a wide stance that would clip the elbows grows the box back out.
+    let h = Math.min(vh, Math.max(vh * 0.45, bh * 1.25, (bw * 1.25) / AR));
+    let w = h * AR;
+    if (w > vw) { w = vw; h = Math.min(vh, w / AR); }
+    return { cx: (Math.max(...xs) + Math.min(...xs)) / 2, cy: (Math.max(...ys) + Math.min(...ys)) / 2, h };
+  });
+  const n = samples.length;
+  const dt = n > 1 ? (samples.at(-1).t - samples[0].t) / (n - 1) : 1 / 30;
+  const win = Math.max(1, Math.round(0.125 / Math.max(dt, 1e-6)));      // ±~0.125 s: symmetric glide
+  const box = (arr, i) => {
+    let a = 0, b = 0;
+    for (let k = Math.max(0, i - win); k <= Math.min(n - 1, i + win); k++) { a += arr[k].cx; b += arr[k].cy; }
+    const c = Math.min(n - 1, Math.max(0, i + win)) - Math.max(0, i - win) + 1;
+    return { cx: a / c, cy: b / c, h: arr[i].h };
+  };
+  return raw.map((r, i) => {
+    const g = box(raw, i);
+    const h = Math.min(vh, Math.max(vh * 0.4, r.h));
+    const w = h * AR;
+    const cx = Math.min(vw - w / 2, Math.max(w / 2, g.cx));              // never crop outside the picture
+    const cy = Math.min(vh - h / 2, Math.max(h / 2, g.cy));
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  });
+}
+
+/* =========================================================
+   ANALYZED-CLIP EXPORT — the report you can send.
+   Records ONLY the window that was scored (segment + auto-trim
+   applied — the exact frames the landmarks came from), with the
+   skeleton, rep verdicts, event markers and a timeline burned
+   into the picture. Recorded live off the decoded video, so the
+   pixels are the same ones the pose model saw — nothing is
+   re-made-up. mp4 when the browser can mux it, webm otherwise.
+========================================================= */
+let clipBadMime = null;   // a codec that recorded zero bytes gets skipped on later attempts
+
+$("clipBtn").onclick = async () => {
+  if (!lastReport || !samples.length) { status("Run an analysis first — the clip exports what was scored.", true); return; }
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) {
+    status("This browser cannot record video clips (no MediaRecorder). The PDF and .txt reports still work.", true); return;
+  }
+  const t0 = samples[0].t, t1 = samples.at(-1).t;
+  const btn = $("clipBtn"); btn.disabled = true;
+  const wasPaused = srcVideo.paused, wasTime = srcVideo.currentTime, wasRate = srcVideo.playbackRate;
+
+  /* Export canvas. Vertical mode renders 720x1280 and, per frame, blits only the
+     subject-tracking 9:16 slice of the source (subjectCrops above), so the phone
+     gets a tall shot that follows the athlete instead of a small figure in a wide
+     frame. Original mode keeps the source resolution — same pixel space the
+     landmarks live in. */
+  const vertical = !!$("clipVertical")?.checked;
+  const sw = srcVideo.videoWidth || 1280, sh = srcVideo.videoHeight || 720;
+  const crops = vertical ? subjectCrops(samples, sw, sh) : null;
+  const cropAt = t => crops[samples.indexOf(nearestSample(t))];
+  const ecv = document.createElement("canvas");
+  ecv.width = vertical ? 720 : sw; ecv.height = vertical ? 1280 : sh;
+  const ec = ecv.getContext("2d");
+  const W = ecv.width, H = ecv.height, sc = Math.max(1, (vertical ? W : H) / 360);   // HUD scale
+
+  /* rep lookup for the burnt-in verdict badges */
+  const reps = Array.isArray(lastReport.reps) ? lastReport.reps : [];
+  const repAt = t => { let hit = null; for (const r of reps) if (t >= r.t - 0.05 && (!hit || r.t > hit.t)) hit = r; return hit; };
+  /* event markers (Jump puts crouch/takeoff/apex/land on rep.ev) */
+  const evs = lastReport.ev && typeof lastReport.ev === "object"
+    ? Object.entries(lastReport.ev).map(([k, v]) => [k, v]).filter(([, v]) => Number.isFinite(v)) : [];
+
+  function drawHud(t) {
+    /* top banner: what this clip is + the score it earned */
+    ec.fillStyle = "rgba(10,12,18,.72)"; ec.fillRect(0, 0, W, 34 * sc);
+    ec.fillStyle = "#e8e6e3"; ec.font = `600 ${13 * sc}px system-ui`; ec.textBaseline = "middle";
+    ec.fillText(`${lastReport.mode} · score ${lastReport.score} · ${gradeFor(lastReport.score)} · app ${APP_VERSION.split(" ")[0]}`, 10 * sc, 17 * sc);
+    ec.textAlign = "right"; ec.fillText(t.toFixed(2) + " s", W - 10 * sc, 17 * sc); ec.textAlign = "left";
+
+    /* event markers: label the frame it happens on (takeoff/landing/apex/crouch) */
+    const NAMES = { takeoffT: "TAKEOFF", landT: "LANDING", apexT: "APEX", crouchT: "BOTTOM" };
+    for (const [k, v] of evs) if (Math.abs(t - v) < 0.12) {
+      ec.fillStyle = "rgba(56,189,248,.85)";
+      ec.font = `700 ${12 * sc}px system-ui`;
+      ec.fillText(NAMES[k] || k, W / 2 - 34 * sc, 58 * sc);
+    }
+    /* current rep badge: number, cells, verdict */
+    const r = repAt(t);
+    if (r) {
+      const k = reps.indexOf(r) + 1;
+      const txt = `rep ${k} · ${(r.cells || []).join(" · ")} ${r.compliant ? "✓" : "✗ " + (r.why || "")}`;
+      ec.font = `600 ${12 * sc}px system-ui`;
+      const w = Math.min(W - 20 * sc, ec.measureText(txt).width + 16 * sc);
+      ec.fillStyle = r.compliant ? "rgba(34,197,94,.82)" : "rgba(220,38,38,.82)";
+      ec.fillRect(8 * sc, H - 62 * sc, w, 20 * sc);
+      ec.fillStyle = "#fff"; ec.fillText(txt, 16 * sc, H - 52 * sc, w - 12 * sc);
+    }
+    /* timeline: the analyzed window, reps as ticks, playhead */
+    const bar = H - 24 * sc, span = Math.max(0.01, t1 - t0);
+    ec.fillStyle = "rgba(255,255,255,.25)"; ec.fillRect(8 * sc, bar, W - 16 * sc, 3 * sc);
+    for (const rp of reps) {
+      ec.fillStyle = rp.compliant ? "#4ade80" : "#f87171";
+      ec.fillRect(8 * sc + (rp.t - t0) / span * (W - 16 * sc), bar - 3 * sc, 2 * sc, 9 * sc);
+    }
+    ec.fillStyle = "#fbbf24";
+    ec.fillRect(8 * sc + Math.max(0, Math.min(1, (t - t0) / span)) * (W - 16 * sc), bar - 4 * sc, 3 * sc, 11 * sc);
+  }
+
+  const mime = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"]
+    .filter(m => m !== clipBadMime)      // skip whatever recorded zero bytes last time
+    .find(m => MediaRecorder.isTypeSupported(m)) || "";
+  const stream = ecv.captureStream(30);
+  const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 10_000_000 } : undefined);
+  const chunks = [];
+  rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+  const stopped = new Promise(res => rec.onstop = res);
+
+  /* one paint pass: decoded video frame + skeleton + HUD */
+  const paint = () => {
+    const t = srcVideo.currentTime;
+    if (crops) {
+      const c = cropAt(t);
+      ec.drawImage(srcVideo, c.x, c.y, c.w, c.h, 0, 0, W, H);
+      /* landmarks are SOURCE-pixel coordinates: map them through the crop so the
+         skeleton lands exactly on the athlete inside the vertical slice. */
+      ec.setTransform(W / c.w, 0, 0, H / c.h, -c.x * W / c.w, -c.y * H / c.h);
+      paintSkeleton(ec, nearestSample(t).pts);
+      ec.setTransform(1, 0, 0, 1, 0, 0);
+    } else {
+      ec.drawImage(srcVideo, 0, 0, W, H);
+      paintSkeleton(ec, nearestSample(t).pts);
+    }
+    drawHud(t);
+  };
+
+  status("Recording the analyzed window in real time — keep this tab visible…");
+  clipRecording = true;
+  srcVideo.pause(); srcVideo.playbackRate = 1;
+  let iv = 0, stopAsap = false, finish = () => {};
+  try {
+    /* Seek ONLY when we need to: assigning currentTime its own value fires no
+       'seeked' event, and waiting for one would hang forever — that was the
+       missing-download bug. A slow decoder gets 2 s, then paints anyway. */
+    if (Math.abs(srcVideo.currentTime - t0) > 0.005) {
+      srcVideo.currentTime = t0;
+      await new Promise(r => {
+        const done = () => { clearTimeout(to); r(); };
+        const to = setTimeout(done, 2000);
+        srcVideo.addEventListener("seeked", done, { once: true });
+      });
+    }
+    paint();
+
+    /* Paint loop drives the stream. The wall-clock deadline is the honest escape
+       hatch: a hidden tab or a stalled decoder must end the file, not hang it. */
+    const budget = (t1 - t0) * 1000 * 3 + 8000;
+    const t0wall = Date.now();
+    const finished = new Promise(res => finish = res);
+    const loop = () => {
+      paint();
+      if (srcVideo.currentTime >= t1 || srcVideo.ended || Date.now() - t0wall > budget) stopAsap = true;
+      if (stopAsap) { finish(); return; }
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+    rec.start(250);
+    try { await srcVideo.play(); }   // muted + user gesture: should never reject; if it does, say so
+    catch (e) { stopAsap = true; finish(); status("The browser refused to play the video, so nothing was recorded.", true); }
+    iv = setInterval(() => {
+      const pct = Math.max(0, Math.min(100, Math.round((srcVideo.currentTime - t0) / Math.max(0.01, t1 - t0) * 100)));
+      if (Date.now() - t0wall > budget) { stopAsap = true; finish(); return; }
+      status(`Recording analyzed clip… ${pct}%`);
+    }, 400);
+    srcVideo.addEventListener("ended", () => { stopAsap = true; finish(); }, { once: true });
+    await finished;
+    clearInterval(iv); iv = 0;
+    srcVideo.pause();
+    try { rec.stop(); } catch (e) {}
+    await stopped;
+
+    /* Save — with an honest failure path: zero bytes is a bug to name, not silence. */
+    const bytes = chunks.reduce((n, c) => n + c.size, 0);
+    if (!bytes) {
+      clipBadMime = mime;   // don't offer the same dead codec again next click
+      status(`The recorder produced no video data (codec: ${mime || "browser default"}). Try once more — the app will fall back to another format; if it repeats, the PDF report still holds everything the numbers show.`, true);
+    } else {
+      const ext = mime.includes("mp4") ? "mp4" : "webm";
+      const name = `JumpLab ${(lastReport.mode || "").replace(/[^\w -]/g, "").replace(/\s+/g, "-").toLowerCase()} ${t0.toFixed(1)}-${t1.toFixed(1)}s${vertical ? "-9x16" : ""}.${ext}`;
+      const url = URL.createObjectURL(new Blob(chunks, { type: mime || "video/webm" }));
+      const a = document.createElement("a");
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();       // detached anchors are blocked by some browsers
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      status(`Clip saved — ${name} (${(bytes / 1e6).toFixed(1)} MB) · only the analyzed window (${(t1 - t0).toFixed(1)} s), skeleton and verdicts burnt in${vertical ? " · vertical 9:16 crop following the subject" : ""}${mime.includes("mp4") ? "" : " · webm because this browser cannot mux mp4"}.`);
+    }
+  } catch (e) {
+    status("Clip export failed: " + (e && e.message ? e.message : e) + " — the report and its numbers are unaffected.", true);
+  } finally {
+    if (iv) clearInterval(iv);
+    clipRecording = false;
+    srcVideo.pause();
+    srcVideo.currentTime = wasTime; if (!wasPaused) srcVideo.play(); srcVideo.playbackRate = wasRate;
+    btn.disabled = false;
+  }
+};
 
 $("exportBtn").onclick = () => {
   if (!lastReport) return;
@@ -1120,8 +2356,191 @@ $("exportBtn").onclick = () => {
 };
 
 /* =========================================================
+   PDF REPORT EXPORT
+   jsPDF is pulled from the CDN the first time it is needed — the page
+   itself never waits on it. The document is rebuilt from lastReport,
+   the same object the page renders, so PDF and screen always agree.
+========================================================= */
+const gradeFor = score =>
+  score >= 90 ? "S — Elite mechanics" : score >= 80 ? "A — Excellent" :
+  score >= 70 ? "B — Good, fine-tune below" : score >= 55 ? "C — Fair, fix priority items" : "D — Rebuild the pattern";
+
+/* jsPDF's standard fonts are WinAnsi-encoded: map the arrows, ticks and
+   emoji the coaching text uses onto ASCII, then drop anything left that
+   the font could not draw, so the PDF never shows garbled boxes. */
+const pdfSafe = s => String(s)
+  .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, "")
+  .replace(/→|⟶/g, "->").replace(/←|⟵/g, "<-").replace(/↑/g, "^").replace(/↓/g, "v")
+  .replace(/[≈]/g, "~").replace(/≥/g, ">=").replace(/≤/g, "<=").replace(/±/g, "+/-")
+  .replace(/✓/g, "(ok)").replace(/✗|✘/g, "(no)").replace(/×/g, "x")
+  .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF\u2018\u2019\u201C\u201D\u2013\u2014\u2026]/g, "");
+
+let pdfBusy = false;
+const loadPdfLib = () => loadPdfLib.p ??= new Promise((res, rej) => {
+  const s = document.createElement("script");
+  s.src = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";
+  s.onload = () => res(window.jspdf.jsPDF);
+  s.onerror = () => { loadPdfLib.p = null; rej(new Error("PDF library failed to download — check the connection and try again.")); };
+  document.head.appendChild(s);
+});
+
+$("pdfBtn").onclick = async () => {
+  if (!lastReport || pdfBusy) return;
+  pdfBusy = true; $("pdfBtn").disabled = true;
+  try {
+    status("Building PDF report…");
+    const JsPDF = await loadPdfLib();
+    const doc = new JsPDF({ unit: "mm", format: "a4" });
+    const W = 210, H = 297, M = 14, r = lastReport;
+    const ink = [30, 41, 59], body = [51, 65, 85], sub = [100, 116, 139];
+    const lvCol = { good: [22, 163, 74], ok: [202, 138, 4], warn: [234, 88, 12], bad: [220, 38, 38], info: [71, 85, 105] };
+    const setFill = c => doc.setFillColor(c[0], c[1], c[2]);
+    const setText = c => doc.setTextColor(c[0], c[1], c[2]);
+    const wrap = (t, w) => doc.splitTextToSize(pdfSafe(t), w);
+    let y = 0;
+    const need = h => { if (y + h > H - 18) { doc.addPage(); y = M; } };
+    const section = t => {
+      need(16);
+      doc.setFont("helvetica", "bold"); doc.setFontSize(11.5); setText(ink);
+      doc.text(pdfSafe(t), M, y);
+      y += 1.6; setFill([30, 41, 59]); doc.rect(M, y, 26, 0.7, "F");
+      y += 5.4;
+    };
+
+    /* header band */
+    setFill([30, 41, 59]); doc.rect(0, 0, W, 26, "F");
+    doc.setTextColor(255, 255, 255); doc.setFont("helvetica", "bold"); doc.setFontSize(16);
+    doc.text("JumpLab", M, 11.5);
+    doc.setFont("helvetica", "normal"); doc.setFontSize(10.5);
+    doc.text(pdfSafe(r.mode), M, 19);
+    doc.setFontSize(8.5); doc.setTextColor(148, 163, 184);
+    doc.text(new Date().toLocaleString(), W - M, 11.5, { align: "right" });
+    doc.text("single-camera biomechanics report", W - M, 19, { align: "right" });
+    y = 34;
+
+    /* athlete & sampling provenance */
+    doc.setFontSize(8.5); setText(sub);
+    for (const m of [
+      lastCfg ? `Athlete: ${showLb(lastCfg.bodyweightKg)} bodyweight + ${showLb(lastCfg.loadKg)} load  |  ${showFtIn(lastCfg.heightCm)} tall  |  ${lastCfg.level}  |  ${lastCfg.sport}` : "",
+      `Method: ${MODEL_NAME} pose landmarks + rule-based scoring (nothing learns from your videos)  |  app ${APP_VERSION}  |  ${lastCfg?.view ?? "?"} view${lastCfg?.variant && lastCfg.variant !== "auto" ? "  |  position filter: " + lastCfg.variant : ""}`,
+      samplesInfo ? `Sampling: ${samplesInfo.frames} poses at ~${samplesInfo.effective} fps (source ${samplesInfo.source || "unknown"} fps)` +
+        (samplesInfo.trim ? `  |  analyzed window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s of dead time cut: ${samplesInfo.trim.how})` : "") : ""
+    ].filter(Boolean)) { doc.text(pdfSafe(m), M, y); y += 4.6; }
+
+    /* score card */
+    y += 3; need(30);
+    setFill([241, 245, 249]); doc.roundedRect(M, y, W - 2 * M, 26, 3, 3, "F");
+    setText(ink); doc.setFont("helvetica", "bold"); doc.setFontSize(30);
+    doc.text(String(r.score), M + 6, y + 17.5);
+    doc.setFontSize(12);
+    doc.text(pdfSafe(gradeFor(r.score)), 46, y + 11.5);
+    doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); setText(sub);
+    doc.text(wrap("Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).", W - 2 * M - 36), 46, y + 17);
+    y += 32;
+
+    /* sub-score bars */
+    section("Sub-scores");
+    const barX = M + 62, barW = W - 2 * M - 74;
+    doc.setFontSize(9);
+    for (const [k, v] of Object.entries(r.subs)) {
+      need(7);
+      doc.setFont("helvetica", "normal"); setText(ink);
+      doc.text(pdfSafe(k), M, y + 3.6);
+      setFill([226, 232, 240]); doc.roundedRect(barX, y, barW, 4, 2, 2, "F");
+      setFill(v >= 80 ? [34, 197, 94] : v >= 60 ? [234, 179, 8] : [239, 68, 68]);
+      doc.roundedRect(barX, y, Math.max(4, barW * v / 100), 4, 2, 2, "F");
+      doc.setFont("helvetica", "bold"); setText(ink);
+      doc.text(String(v), W - M, y + 3.6, { align: "right" });
+      y += 7;
+    }
+    y += 3;
+
+    /* metrics table */
+    section("Measured metrics");
+    doc.setFontSize(8.6);
+    for (const [k, v, note] of r.metrics) {
+      const noteL = wrap(note || "", W - M - (M + 118));
+      const h = Math.max(6.2, noteL.length * 3.4 + 2.8);
+      need(h);
+      doc.setFont("helvetica", "bold"); setText(ink); doc.text(pdfSafe(k), M, y + 3.6);
+      setText([37, 99, 235]); doc.text(pdfSafe(v), M + 78, y + 3.6);
+      doc.setFont("helvetica", "normal"); setText(sub);
+      if (noteL[0]) doc.text(noteL, M + 118, y + 3.6);
+      y += h - 0.8;
+      doc.setDrawColor(226, 232, 240); doc.setLineWidth(0.2); doc.line(M, y, W - M, y);
+      y += 1.6;
+    }
+    y += 3;
+
+    /* repetition breakdown — every rep listed, rejected ones name their rule */
+    if (Array.isArray(r.reps) && r.reps.length) {
+      section("Repetition breakdown");
+      doc.setFontSize(8.4);
+      for (const [k, x] of r.reps.entries()) {
+        need(6);
+        doc.setFont("helvetica", "bold"); setText(ink);
+        doc.text(pdfSafe(`Rep ${k + 1} @ ${(+x.t).toFixed(2)} s${x.scored ? " (scored)" : ""}`), M, y + 3.4);
+        doc.setFont("helvetica", "normal"); setText([100, 116, 139]);
+        doc.text(pdfSafe(x.cells.join("  ·  ")), M + 46, y + 3.4);
+        doc.setFont("helvetica", "bold"); setText(x.compliant ? [22, 163, 74] : [220, 38, 38]);
+        doc.text(pdfSafe(x.compliant ? "COMPLIANT" : "REJECTED: " + x.why), M + 118, y + 3.4);
+        y += 6;
+      }
+      y += 3;
+    }
+
+    /* perspective */
+    section("Perspective — where this puts you");
+    doc.setFontSize(8.8); setText(body);
+    for (const p of r.perspective) {
+      const L = wrap(p.txt, W - 2 * M - 5);
+      const ph = L.length * 3.8 + 2.6;
+      need(ph);
+      setFill([30, 41, 59]); doc.rect(M, y - 0.6, 1.4, ph, "F");
+      doc.text(L, M + 4, y + 2.8);
+      y += ph + 1.4;
+    }
+    y += 3;
+
+    /* coaching feedback */
+    section("Coaching feedback");
+    for (const f of r.feedback) {
+      const L = wrap(f.tip, W - 2 * M);
+      const ph = 6.4 + L.length * 3.6 + 2.6;
+      need(ph);
+      setFill(lvCol[f.level] || lvCol.info);
+      doc.roundedRect(M, y, 16, 4.6, 2, 2, "F");
+      doc.setTextColor(255, 255, 255); doc.setFont("helvetica", "bold"); doc.setFontSize(7.2);
+      doc.text(f.level.toUpperCase(), M + 8, y + 3.2, { align: "center" });
+      setText(ink); doc.setFontSize(9.2);
+      doc.text(pdfSafe(f.area), M + 20, y + 3.5);
+      y += 6.4;
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.7); setText(body);
+      doc.text(L, M, y + 2.8);
+      y += L.length * 3.6 + 3.4;
+    }
+
+    /* footer on every page + save */
+    const pages = doc.getNumberOfPages();
+    for (let i = 1; i <= pages; i++) {
+      doc.setPage(i);
+      doc.setFontSize(7.2); setText([148, 163, 184]);
+      doc.text("Estimates from 2-D video analysis - coaching-level approximations, not lab-grade data. Not medical advice.  Generated by JumpLab.", M, H - 8);
+      doc.text(`${i} / ${pages}`, W - M, H - 8, { align: "right" });
+    }
+    doc.save(`jumplab-report-${new Date().toISOString().slice(0, 10)}.pdf`);
+    status("PDF report saved — check your downloads.");
+  } catch (e) {
+    status(e && e.message ? e.message : String(e), true);
+  } finally {
+    pdfBusy = false; $("pdfBtn").disabled = false;
+  }
+};
+
+/* =========================================================
    MAIN
 ========================================================= */
+let clipRecording = false;   // owns the playhead while the clip exporter runs
 let lastCfg = null;
 let running = false;
 
@@ -1161,14 +2580,49 @@ $("analyzeBtn").onclick = async () => {
       heightCm: heightCmFromInputs(),
       sport: $("sport").value,
       view: $("view").value,
+      variant: (activeTab === "burpee" ? $("burpeeVariant").value : $("pushupVariant").value) || "auto",   // push-up position filter (Push-Up and Burpee tabs)
+      squatProtocol: $("squatProtocol").value || "normal",   // squat protocol filter
       timeScale: 1 / (+($("clipSpeed").value) || 1)   // real seconds per file second
     };
-    samples = await sampleVideo(+$("fpsSel").value, activeTab === "pushup" ? "pushup" : "jump", $("trimChk").checked);
+    const aMode = activeTab === "pushup" ? "pushup" : activeTab === "squat" ? "squat" : activeTab === "burpee" ? "burpee" : "jump";
+    /* Same video + same capture settings = same pose data, reused. Anything
+       that changes WHICH frames get landmarked changes the key and forces a
+       fresh pass. Analysis-only settings (protocol, position filter, view,
+       level, clip speed) re-run instantly on the cached pose data. */
+    const sampKey = `${videoName ?? "clip"}|${(srcVideo.duration || 0).toFixed(2)}|${$("fpsSel").value}|${$("trimChk").checked ? "trim" : "full"}|${aMode}`;
+    if (!$("retrackChk").checked && poseCache && poseCache.key === sampKey) {
+      samples = poseCache.samples;
+      samplesInfo = poseCache.info;
+      setProgress(1, "Reusing the pose data already tracked for this clip — same frames, same numbers. Tick \u21bb Re-track pose to landmark the video again from scratch.");
+    } else {
+      samples = await sampleVideo(+$("fpsSel").value, aMode, $("trimChk").checked);
+      poseCache = { key: sampKey, samples, info: samplesInfo };
+    }
     if (!samples.length) throw cancelRequested
       ? "Cancelled — nothing to report."
       : "No person detected in the video. Use a clip where the whole body is visible and reasonably large in frame.";
 
-    lastReport = activeTab === "pushup" ? analyzePushUp(samples, cfg) : analyzeJump(samples, { ...cfg, view: cfg.view });
+    /* Task 3 — recording quality is checked BEFORE scoring. An unmeasurable
+       clip fails here with a concrete retake instruction, rather than producing
+       a number that quietly rests on hidden joints or a moving camera. */
+    const gate = qualityGate(samples, cfg, aMode === "pushup" ? "pushup" : aMode === "burpee" ? "burpee" : "jump");
+    cfg.viewDetected = gate.view;
+    if (gate.blockers.length) throw gate.blockers.join(" ");
+
+    lastReport = aMode === "pushup" ? analyzePushUp(samples, cfg)
+      : aMode === "squat" ? analyzeSquat(samples, cfg)
+      : aMode === "burpee" ? analyzeBurpee(samples, cfg)
+      : analyzeJump(samples, { ...cfg, view: cfg.view });
+    lastReport.gate = gate;
+    {
+      const lines = [...gate.warns.map(w => "⚠ " + w), ...gate.unavailable.map(u => "Not fully supported: " + u + ".")];
+      lastReport.feedback.unshift({
+        level: lines.length ? "warn" : "good", area: "Recording quality", t: null,
+        tip: lines.length
+          ? lines.join("  ") + (gate.warns.length ? "  Score what this clip can still show, but retest with a cleaner clip before trusting a number." : "  The angle-based results stay valid; only the affected measurements are discounted.")
+          : "Passed: full body in frame, required joints visible, framing stable, camera view matches the profile, and a complete repetition was recorded — this is the best data the clip can give."
+      });
+    }
     renderReport(lastReport);
     status(`Done. Analyzed ${samples.length} poses at ~${samplesInfo.effective} fps` +
       (samplesInfo.source ? ` (source: ${samplesInfo.source} fps)` : "") +
@@ -1189,7 +2643,8 @@ $("analyzeBtn").onclick = async () => {
       landmarker = null;
       status("Pose model hit an internal graph error and was reset — press ▶ Analyze to retry. If it repeats, shorten the clip or untick ✂ Auto-trim.", true);
     } else {
-      status(msg + (typeof e === "string" ? "" : " (try reloading the page if the model failed to download)"), true);
+      status(msg + (typeof e === "string" ? "" :
+        " — unexpected app error (not a verdict on your footage). Ctrl+Shift+R to reload fresh code and press Analyze again; if it returns, the athlete leaving the frame mid-rep is the usual trigger and the next release will name it as such."), true);
     }
     console.error(e);
   } finally {

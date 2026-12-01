@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="style.css?v=0.8.3" />
 </head>
 <body>
 <header>
@@ -14,6 +14,8 @@
 
 <nav class="tabs">
   <button class="tab active" data-tab="jump">🦵 Jump Squat</button>
+  <button class="tab" data-tab="squat">🏋️ Squat</button>
+  <button class="tab" data-tab="burpee">🔥 Burpee</button>
   <button class="tab" data-tab="sport">🏀 Game Footage</button>
   <button class="tab" data-tab="pushup">💪 Push-Up Form</button>
   <button class="tab" data-tab="guide">📘 Technique Guide</button>
@@ -110,8 +112,39 @@
       </label>
       <span class="fpsinfo">Slow-motion files are already time-stretched — tell the app, or flight time (and jump height) is measured in the wrong seconds.</span>
     </div>
+    <div class="run-row hidden" id="pushupVariantRow">
+      <label class="fps">Position
+        <select id="pushupVariant">
+          <option value="auto" selected>Auto-detect</option>
+          <option value="standard">Standard (toes)</option>
+          <option value="knee">Knee variation</option>
+        </select>
+      </label>
+      <span class="fpsinfo">Filters which push-up position the analysis expects. The knee variation is judged on the <b>knee → hip → shoulder</b> line (the knee is allowed to be bent); standard is judged on ankle → hip → shoulder. Auto reads the position from your joint data — with a straight knee angle and a level torso it never flags a knee push-up for "broken body line".</span>
+    </div>
+    <div class="run-row hidden" id="burpeeVariantRow">
+      <label class="fps">Burpee push-up
+        <select id="burpeeVariant">
+          <option value="auto" selected>Auto-detect</option>
+          <option value="standard">Standard (toes)</option>
+          <option value="knee">On the knees</option>
+        </select>
+      </label>
+      <span class="fpsinfo">How the push-up half of the burpee is performed. <b>On the knees</b> grades the floor phase on the <b>knee → hip → shoulder</b> line (the knee stays on the floor, so it is never flagged for a "broken" ankle line) and labels the report "knee variation" — the jump half is graded exactly the same either way.</span>
+    </div>
+    <div class="run-row hidden" id="squatProtocolRow">
+      <label class="fps">Squat protocol
+        <select id="squatProtocol">
+          <option value="normal" selected>Normal (continuous reps)</option>
+          <option value="paused">Paused (1–2 s motionless hold at the bottom)</option>
+          <option value="single">Single-leg</option>
+        </select>
+      </label>
+      <span class="fpsinfo">Sets the rep target and the feedback rules. Paused reps are graded on a motionless hold — not penalized for tempo. Single-leg is graded mainly on pelvic level, and the front view is the view that can see it; knee valgus and pelvic level are never guessed from the wrong plane.</span>
+    </div>
     <div class="run-row">
       <label class="fps"><input type="checkbox" id="trimChk" class="chk" checked> ✂ Auto-trim dead time</label>
+      <label class="fps"><input type="checkbox" id="retrackChk" class="chk"> ↻ Re-track pose (fresh landmarking)</label>
       <span class="fpsinfo">The app plays your clip once and tracks every frame, then scores only the rep it found — takeoff, or the push-up reps — plus ~1.2 s of standing before it and 0.6 s after, which is what the floor line, the standing baseline and the start of the countermovement are calibrated from. Playback then loops that window, so you are not watching dead air. Untick to score the whole file.</span>
     </div>
     <p class="note">⏱ Sampling works by <b>playing the clip forward</b> and reading the frames the decoder presents, so analysis takes about as long as the clip itself. It caps sampling at your file's <b>real</b> frame rate — a clip shot at 30 fps only contains 30 frames per second, so 120 fps can't invent detail the camera never recorded. For genuine 120 fps detail, shoot in your phone's <b>slow-motion (120 fps)</b> mode; the readout above confirms what it found.</p>
@@ -130,6 +163,7 @@
 
     <div class="panel">
       <h3>Sub-scores</h3>
+      <p class="subnote">Anchors are hand-set thresholds from standard coaching practice (90–110° countermovement bottom, rigid plank line, ~2 s transition, etc.), weighted into the composite — not a validated normative database. The Technique Guide has the full scoring basis.</p>
       <div id="subscores"></div>
     </div>
 
@@ -143,13 +177,30 @@
       <div id="metrics" class="metric-grid"></div>
     </div>
 
+    <div class="panel hidden" id="repPanel">
+      <h3>Repetition breakdown</h3>
+      <div id="repTable"></div>
+      <p class="note" style="margin-top:8px">Every repetition links to its own frame. “Rejected” names the rule the rep missed — the count includes failures, nothing is quietly dropped. Verify against a hand count occasionally: automated counts are honest about errors, not assumed exact.</p>
+    </div>
+
     <div class="panel">
       <h3>Coaching feedback</h3>
       <div id="feedback"></div>
     </div>
 
     <div class="panel">
+      <h3>📁 Session history <small style="color:var(--dim);font-weight:400">— saved on this device only; nothing is uploaded</small></h3>
+      <div id="historyList"></div>
+      <p class="note" style="margin-top:10px">Scores compare honestly only between <b>equivalent</b> sessions. Any row listing setup changes (camera view, position filter, calibration height, frame rate, app/model version…) had a different setup — treat its delta as indicative, not a measured change. Expect repeat-day noise before labeling a trend real.</p>
+      <button id="clearHistBtn" class="btn ghost">🗑 Clear history</button>
+    </div>
+
+    <div class="panel">
+      <button id="pdfBtn" class="btn primary">📄 Export report (PDF)</button>
+      <button id="clipBtn" class="btn ghost">🎬 Download analyzed clip (video)</button>
+      <label class="fps"><input type="checkbox" id="clipVertical" class="chk" checked> ↕ Vertical 9:16 crop that follows the subject (phone-friendly)</label>
       <button id="exportBtn" class="btn ghost">⬇ Export report (.txt)</button>
+      <p class="note">The clip export plays the analyzed window once in real time and saves it with the skeleton, rep flags and event markers burned in — only the frames the score was computed from. Vertical mode cuts a 9:16 shot that follows the athlete for phone viewing; untick it for the original framing. Keep this tab visible while it records.</p>
     </div>
   </section>
 
@@ -225,6 +276,7 @@
       <li><b>Breathing:</b> inhale down, exhale up.</li>
     </ol>
     <p class="note">Too hard? Elevate hands on a bench. Too easy? Elevate feet, add a pause at the bottom, or wear a weighted vest.</p>
+    <p class="note">💺 <b>Knee variation:</b> set <i>Position</i> to <i>Knee</i> (or leave it on Auto — the app detects the bent, stationary knee under a level torso). The knee position is a legitimate progression that carries roughly half your bodyweight, not a lesser push-up: the app simply measures the rigid segment as <b>knee → hip → shoulder</b> instead of ankle → hip → shoulder, and the #1 thing it grades is <b>hip sag or pike</b> under that line. Depth, lockout, symmetry and tempo rules are identical.</p>
 
     <h2>✅ Correct Jump Squat Form</h2>
     <ol class="guide">
@@ -243,9 +295,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build 44bb873 · inputs lb &amp; ft/in · outputs in &amp; mph · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.7 · named height methods A/B + agreement check · cue→frame evidence seeking · local session history · inputs lb &amp; ft/in · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=0.8.3"></script>
 </body>
 </html>
