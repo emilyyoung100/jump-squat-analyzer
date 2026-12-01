@@ -34,6 +34,8 @@ video{width:100%;max-height:420px;background:#000;border-radius:10px;border:1px 
 .btn.primary:disabled{background:#2a3a4a;color:#5a6a7a;cursor:not-allowed}
 .btn.ghost{background:transparent;border:1px solid var(--line);color:var(--txt)}
 .btn.danger{background:var(--bad);color:#200}
+.btn.warn{background:var(--warn);color:#241a00}
+.btn.warn:disabled{opacity:.5;cursor:wait}
 .hidden{display:none!important}
 .run-row{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 .fps{flex-direction:row;align-items:center;gap:10px}

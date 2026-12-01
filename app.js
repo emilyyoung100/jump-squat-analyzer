@@ -108,19 +108,109 @@ async function decodeCheck(name) {
   return null;
 }
 
+/* ── In-browser clip conversion (ffmpeg.wasm) ─────────────────────────────
+   iPhone records .MOV in H.265/HEVC, which Chrome cannot decode at all and
+   Edge decodes only haltingly. Rather than turning the user away, rebuild the
+   clip as H.264 MP4 locally with ffmpeg.wasm: the file never leaves the
+   device, and the single-thread core needs no special security headers, so it
+   works on plain static hosting. The ~32 MB core downloads once, lazily —
+   only when a clip actually fails to decode. */
+let lastFile = null;
+let ffmpegInstance = null;
+async function getFFmpeg() {
+  if (ffmpegInstance) return ffmpegInstance;
+  setProgress(0, "Downloading the video converter (~32 MB, one time only)…");
+  const { FFmpeg } = await import("https://esm.sh/@ffmpeg/ffmpeg@0.12.10");
+  const ff = new FFmpeg();
+  ff.on("log", ({ message }) => console.debug("[ffmpeg]", message));
+  await ff.load({
+    coreURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
+    wasmURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm"
+  });
+  ffmpegInstance = ff;
+  return ff;
+}
+
+async function convertClip() {
+  if (!lastFile) { status("Re-select the video file first — the browser dropped its handle on it.", true); return; }
+  $("convertBtn").disabled = true;
+  $("analyzeBtn").disabled = true;
+  try {
+    const ff = await getFFmpeg();
+    const ext = (lastFile.name.match(/\.([a-z0-9]+)$/i) || [, "mov"])[1].toLowerCase();
+    const inName = "input." + ext, outName = "output.mp4";
+    setProgress(0, "Reading the clip…");
+    await ff.writeFile(inName, new Uint8Array(await lastFile.arrayBuffer()));
+    const dur = isFinite(srcVideo.duration) && srcVideo.duration > 0 ? srcVideo.duration : null;
+    const onProg = ({ time }) => {
+      if (dur) setProgress(Math.min(0.98, time / 1e6 / dur), `Converting ${lastFile.name} → MP4… ${Math.round(Math.min(98, time / 1e6 / dur * 100))}%`);
+      else setProgress(0.5, `Converting ${lastFile.name} → MP4… (duration unknown)`);
+    };
+    ff.on("progress", onProg);
+    let code;
+    try {
+      code = await ff.exec(["-i", inName, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                            "-pix_fmt", "yuv420p", "-movflags", "faststart", "-an", outName]);
+    } finally { ff.off("progress", onProg); }
+    const data = await ff.readFile(outName);
+    await ff.deleteFile(inName).catch(() => {});
+    await ff.deleteFile(outName).catch(() => {});
+    if (code !== 0 || !data || !data.length) throw "The converter could not read this file (ffmpeg exit " + code + ").";
+    const blob = new Blob([data.buffer], { type: "video/mp4" });
+    const convertedName = lastFile.name.replace(/\.[a-z0-9]+$/i, "") + " (MP4).mp4";
+    srcVideo.src = URL.createObjectURL(blob);
+    videoName = convertedName;
+    poseCache = null; detectedFps = null; samplesInfo = null;
+    $("fpsInfo").textContent = "re-checking the converted clip…";
+    const bad = await decodeCheck(convertedName);
+    if (bad) throw "The converted file still will not decode: " + bad;
+    const fps = await probeSourceFps();
+    if (fps) {
+      detectedFps = fps;
+      $("fpsInfo").textContent = `source: ${fps} fps · ${srcVideo.videoWidth}×${srcVideo.videoHeight} · converted from HEVC`;
+      const sel = $("fpsSel");
+      [...sel.options].filter(o => o.dataset.dynamic).forEach(o => o.remove());
+      if (![...sel.options].some(o => +o.value === fps)) {
+        const opt = new Option(`${fps} fps (every frame in this file)`, fps);
+        opt.dataset.dynamic = "1";
+        sel.add(opt);
+      }
+      sel.value = String(fps);
+    }
+    $("convertBtn").classList.add("hidden");
+    $("analyzeBtn").disabled = false;
+    status(`✔ Converted to MP4 (${Math.round(blob.size / 1e6 * 10) / 10} MB) — the clip is playable and decodable now. Press ▶ Analyze.`);
+  } catch (e) {
+    status("Conversion failed: " + ((e && e.message) || e) + " — as a fallback, re-export the clip as MP4/H.264 (iPhone: Settings → Camera → Formats → Most Compatible).", true);
+    $("analyzeBtn").disabled = !srcVideo.src;
+  } finally {
+    $("convertBtn").disabled = false;
+    setProgress(1, "");
+  }
+}
+$("convertBtn").onclick = convertClip;
+
 $("fileInput").onchange = async e => {
   const f = e.target.files[0];
   if (!f) return;
+  lastFile = f;
   srcVideo.src = URL.createObjectURL(f);
   videoName = f.name;
   poseCache = null;
   srcVideo.classList.remove("hidden");
   $("analyzeBtn").disabled = false;
+  $("convertBtn").classList.add("hidden");
   $("fpsInfo").textContent = "reading frame rate…";
   detectedFps = null; samplesInfo = null;
   status("Video loaded: " + f.name + ". Press Analyze.");
   const bad = await decodeCheck(f.name);
-  if (bad) { $("fpsInfo").textContent = "this file cannot be decoded"; $("analyzeBtn").disabled = true; status(bad, true); return; }
+  if (bad) {
+    $("fpsInfo").textContent = "this file cannot be decoded";
+    $("analyzeBtn").disabled = true;
+    $("convertBtn").classList.remove("hidden");
+    status(bad + " Press the 🔁 Convert button — the app will rebuild the clip as MP4 inside your browser (nothing is uploaded), then Analyze becomes available.", true);
+    return;
+  }
   const fps = await probeSourceFps();
   if (!fps) { $("fpsInfo").textContent = "frame rate unknown — will auto-cap while sampling"; return; }
   detectedFps = fps;
@@ -2598,9 +2688,16 @@ $("analyzeBtn").onclick = async () => {
       samples = await sampleVideo(+$("fpsSel").value, aMode, $("trimChk").checked);
       poseCache = { key: sampKey, samples, info: samplesInfo };
     }
-    if (!samples.length) throw cancelRequested
-      ? "Cancelled — nothing to report."
-      : "No person detected in the video. Use a clip where the whole body is visible and reasonably large in frame.";
+    if (!samples.length) {
+      /* A .MOV, an undecodable track, or a browser with no QuickTime support —
+         in every one of those cases conversion is more likely the fix than a
+         retake, so offer the button right here. */
+      if (!srcVideo.videoWidth || /\.mov$/i.test(videoName || "") || srcVideo.canPlayType("video/quicktime") === "")
+        $("convertBtn").classList.remove("hidden");
+      throw cancelRequested
+        ? "Cancelled — nothing to report."
+        : "No usable frames were decoded or no person was detected. If this is an iPhone .MOV (H.265/HEVC) clip, press the 🔁 Convert button to rebuild it as MP4 in your browser — otherwise use a clip where the whole body is visible and reasonably large in frame.";
+    }
 
     /* Task 3 — recording quality is checked BEFORE scoring. An unmeasurable
        clip fails here with a concrete retake instruction, rather than producing
