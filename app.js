@@ -123,7 +123,7 @@ async function getFFmpeg() {
     setProgress(0, "Loading the video converter…");
     await new Promise((res, rej) => {
       const s = document.createElement("script");
-      s.src = "https://unpkg.com/@ffmpeg/ffmpeg@0.11.7/dist/ffmpeg.min.js";
+      s.src = "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js";
       s.onload = res;
       s.onerror = () => rej("could not load the converter script (check your connection)");
       document.head.append(s);
@@ -131,7 +131,7 @@ async function getFFmpeg() {
   }
   setProgress(0, "Downloading the video converter engine (~30 MB, one time only)…");
   const ff = window.FFmpegUtil.createFFmpeg({
-    corePath: "https://unpkg.com/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
+    corePath: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
     log: false, progress: true
   });
   await ff.load();
