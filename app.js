@@ -119,7 +119,7 @@ let lastFile = null;
 let ffmpegInstance = null;
 async function getFFmpeg() {
   if (ffmpegInstance?.loaded) return ffmpegInstance;
-  if (!window.FFmpegUtil) {
+  if (!window.FFmpeg) {
     setProgress(0, "Loading the video converter…");
     await new Promise((res, rej) => {
       const s = document.createElement("script");
@@ -130,7 +130,7 @@ async function getFFmpeg() {
     });
   }
   setProgress(0, "Downloading the video converter engine (~30 MB, one time only)…");
-  const ff = window.FFmpegUtil.createFFmpeg({
+  const ff = window.FFmpeg.createFFmpeg({
     corePath: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
     log: false, progress: true
   });
@@ -146,7 +146,7 @@ async function convertClip() {
   $("analyzeBtn").disabled = true;
   try {
     const ff = await getFFmpeg();
-    const { fetchFile } = window.FFmpegUtil;
+    const { fetchFile } = window.FFmpeg;
     const ext = (lastFile.name.match(/\.([a-z0-9]+)$/i) || [, "mov"])[1].toLowerCase();
     const inName = "input." + ext, outName = "output.mp4";
     setProgress(0, "Reading the clip…");
