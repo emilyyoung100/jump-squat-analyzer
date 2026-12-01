@@ -118,15 +118,24 @@ async function decodeCheck(name) {
 let lastFile = null;
 let ffmpegInstance = null;
 async function getFFmpeg() {
-  if (ffmpegInstance) return ffmpegInstance;
-  setProgress(0, "Downloading the video converter (~32 MB, one time only)…");
-  const { FFmpeg } = await import("https://esm.sh/@ffmpeg/ffmpeg@0.12.10");
-  const ff = new FFmpeg();
-  ff.on("log", ({ message }) => console.debug("[ffmpeg]", message));
-  await ff.load({
-    coreURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
-    wasmURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm"
+  if (ffmpegInstance?.loaded) return ffmpegInstance;
+  if (!window.FFmpegUtil) {
+    setProgress(0, "Loading the video converter…");
+    await new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = "https://unpkg.com/@ffmpeg/ffmpeg@0.11.7/dist/ffmpeg.min.js";
+      s.onload = res;
+      s.onerror = () => rej("could not load the converter script (check your connection)");
+      document.head.append(s);
+    });
+  }
+  setProgress(0, "Downloading the video converter engine (~30 MB, one time only)…");
+  const ff = window.FFmpegUtil.createFFmpeg({
+    corePath: "https://unpkg.com/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
+    log: false, progress: true
   });
+  await ff.load();
+  ff.loaded = true;
   ffmpegInstance = ff;
   return ff;
 }
@@ -137,25 +146,22 @@ async function convertClip() {
   $("analyzeBtn").disabled = true;
   try {
     const ff = await getFFmpeg();
+    const { fetchFile } = window.FFmpegUtil;
     const ext = (lastFile.name.match(/\.([a-z0-9]+)$/i) || [, "mov"])[1].toLowerCase();
     const inName = "input." + ext, outName = "output.mp4";
     setProgress(0, "Reading the clip…");
-    await ff.writeFile(inName, new Uint8Array(await lastFile.arrayBuffer()));
+    await ff.writeFile(inName, await fetchFile(lastFile));
     const dur = isFinite(srcVideo.duration) && srcVideo.duration > 0 ? srcVideo.duration : null;
-    const onProg = ({ time }) => {
+    ff.setProgress(({ time }) => {
       if (dur) setProgress(Math.min(0.98, time / 1e6 / dur), `Converting ${lastFile.name} → MP4… ${Math.round(Math.min(98, time / 1e6 / dur * 100))}%`);
       else setProgress(0.5, `Converting ${lastFile.name} → MP4… (duration unknown)`);
-    };
-    ff.on("progress", onProg);
-    let code;
-    try {
-      code = await ff.exec(["-i", inName, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-                            "-pix_fmt", "yuv420p", "-movflags", "faststart", "-an", outName]);
-    } finally { ff.off("progress", onProg); }
+    });
+    await ff.run("-i", inName, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                 "-pix_fmt", "yuv420p", "-movflags", "faststart", "-an", outName);
     const data = await ff.readFile(outName);
     await ff.deleteFile(inName).catch(() => {});
     await ff.deleteFile(outName).catch(() => {});
-    if (code !== 0 || !data || !data.length) throw "The converter could not read this file (ffmpeg exit " + code + ").";
+    if (!data || !data.length) throw "The converter produced no output.";
     const blob = new Blob([data.buffer], { type: "video/mp4" });
     const convertedName = lastFile.name.replace(/\.[a-z0-9]+$/i, "") + " (MP4).mp4";
     srcVideo.src = URL.createObjectURL(blob);
