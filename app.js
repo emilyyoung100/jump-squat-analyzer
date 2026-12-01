@@ -2226,6 +2226,28 @@ function nearestSample(t) {
   for (const s of samples) if (Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
   return best;
 }
+/* Smooth playback: timeupdate fires only ~4-15x/s, and snapping to the
+   nearest sampled frame makes the skeleton stutter behind the video.
+   Interpolate landmark positions between the two surrounding analyzed
+   frames (binary search, samples are time-ordered) and repaint on every
+   animation frame while playing. */
+function lerpLandmarks(t) {
+  const S = samples;
+  if (!S.length) return null;
+  if (t <= S[0].t) return S[0].pts;
+  let last = S.length - 1;
+  if (t >= S[last].t) return S[last].pts;
+  let lo = 0, hi = last;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (S[m].t <= t) lo = m; else hi = m; }
+  const a = S[lo], b = S[hi];
+  const f = Math.max(0, Math.min(1, (t - a.t) / Math.max(1e-6, b.t - a.t)));
+  const out = new Array(a.pts.length);
+  for (let i = 0; i < a.pts.length; i++) {
+    const pa = a.pts[i], pb = b.pts[i];
+    out[i] = { x: pa.x + (pb.x - pa.x) * f, y: pa.y + (pb.y - pa.y) * f, v: (pa.v + pb.v) / 2 };
+  }
+  return out;
+}
 /* The canvas covers the whole video ELEMENT, but object-fit:contain draws the
    picture inside a smaller, centered rectangle (letterboxed). Painting in raw
    video pixels stretched to the element put the skeleton off the athlete —
@@ -2248,7 +2270,8 @@ function drawOverlayAt(t) {
   octx.setTransform(1, 0, 0, 1, 0, 0);
   octx.clearRect(0, 0, overlay.width, overlay.height);
   octx.setTransform(dpr * rect.s, 0, 0, dpr * rect.s, dpr * rect.x, dpr * rect.y);
-  paintSkeleton(octx, nearestSample(t).pts, 1 / rect.s);
+  const pts = lerpLandmarks(t);
+  if (pts) paintSkeleton(octx, pts, 1 / rect.s);
 }
 /* keep the mapping honest when the window/layout changes */
 window.addEventListener("resize", () => { if (samples.length) drawOverlayAt(srcVideo.currentTime); });
@@ -2260,8 +2283,19 @@ srcVideo.addEventListener("timeupdate", () => {
   if (clipRecording) return;
   if (w && !srcVideo.paused && srcVideo.currentTime > w.to) srcVideo.currentTime = w.from;
   overlay.classList.remove("hidden");
-  drawOverlayAt(srcVideo.currentTime);
 });
+/* Repaint the skeleton on every animation frame while playing: timeupdate is
+   far too slow (~4-15 Hz) to look attached to a 30-120 fps video. When the
+   video is paused, the timeupdate/seek handlers keep the last paint current. */
+(function overlayLoop() {
+  if (samples.length && !srcVideo.paused && !clipRecording)
+    drawOverlayAt(srcVideo.currentTime);
+  requestAnimationFrame(overlayLoop);
+})();
+/* one fresh paint whenever playback stops (pause, seek-end, ended) */
+["pause", "ended", "seeked"].forEach(ev => srcVideo.addEventListener(ev, () => {
+  if (samples.length && !clipRecording) drawOverlayAt(srcVideo.currentTime);
+}));
 
 /* Vertical (9:16) crop that FOLLOWS the subject — for phone viewing. Per analyzed
    frame, take the visible-landmark bounding box, pad it so headroom at the top of
@@ -2397,14 +2431,14 @@ $("clipBtn").onclick = async () => {
       /* landmarks are SOURCE-pixel coordinates: map them through the crop so the
          skeleton lands exactly on the athlete inside the vertical slice. */
       ec.setTransform(W / c.w, 0, 0, H / c.h, -c.x * W / c.w, -c.y * H / c.h);
-      paintSkeleton(ec, nearestSample(t).pts);
+      const ptsC = lerpLandmarks(t); if (ptsC) paintSkeleton(ec, ptsC);
       ec.setTransform(1, 0, 0, 1, 0, 0);
     } else {
       ec.drawImage(srcVideo, 0, 0, W, H);
       /* same coordinate-space care as the crop branch: landmarks are source
          pixels; the export canvas may be a different size. */
       ec.setTransform(W / srcVideo.videoWidth, 0, 0, H / srcVideo.videoHeight, 0, 0);
-      paintSkeleton(ec, nearestSample(t).pts, srcVideo.videoWidth / W);
+      const ptsF = lerpLandmarks(t); if (ptsF) paintSkeleton(ec, ptsF, srcVideo.videoWidth / W);
       ec.setTransform(1, 0, 0, 1, 0, 0);
     }
     drawHud(t);
