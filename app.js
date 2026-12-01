@@ -1199,7 +1199,7 @@ function analyzeJump(samples, cfg) {
     if (fpsEff < 12) bad.push("frame rate too low to time flight");
     if (!(rise > 0.02 && hF > rise * 0.45 && hF < rise * 2.2)) bad.push("flight time and hip rise disagree");
     if (hF >= 1.2) bad.push("implied height not human");
-    return { t: tT, scored: i0 <= apex && apex <= i1,
+    return { t: tT, scored: i0 <= apex && apex <= i1, h: hF, tf,
              cells: [`flight ${(tf * 1000).toFixed(0)} ms`, `height ${showIn(hF * 100)}`, `hip rise ${showIn(rise * 100, 1)}`],
              compliant: !bad.length, why: bad.join(", ") };
   });
@@ -1262,6 +1262,9 @@ function analyzeJump(samples, cfg) {
   const AREA_T = { "Squat angle": ev.crouchT, "Foot position": ev.crouchT, "Arm distribution": ev.takeoffT, "Head/trunk": ev.apexT, "Extension": ev.takeoffT };
   rep.feedback.forEach(f => { if (f.t === undefined) f.t = AREA_T[f.area] ?? null; });
   rep.reps = jumpReps;
+  /* raw SI numbers for the load–performance graphs (screen/PDF text uses the
+     display helpers above; charts want the underlying values) */
+  rep.raw = { loadKg: cfg.loadKg || 0, bwKg: cfg.bodyweightKg, jumpM: jumpCm / 100, v0, powerW, wattsPerKg, trusted: flightValid && jumpSanity };
   return rep;
 }
 
@@ -2621,6 +2624,232 @@ async function captureReportSnapshots(feedback) {
   return map;
 }
 
+/* ── Trial history + load–performance graphs ─────────────────────────────
+   The "vs load" charts need several trials — one clip alone cannot show them.
+   Every jump analysis appends its raw flight-time heights to a small
+   localStorage log (re-analyzing a clip replaces its older entry; the log is
+   capped and scoped by bodyweight so two athletes never share a chart).
+   Disk format stays SI; charts draw in the report's units (US customary). */
+const TRIAL_KEY = "jumplab-triallog-v1";
+const loadTrialLog = () => { try { return JSON.parse(localStorage.getItem(TRIAL_KEY)) || []; } catch { return []; } };
+function logJumpTrial(rep) {
+  if (!rep?.raw || !videoName) return;
+  const raw = rep.raw;
+  const hs = (rep.reps || []).filter(x => x.compliant && Number.isFinite(x.h) && x.h > 0.02).map(x => x.h);
+  if (!hs.length && Number.isFinite(raw.jumpM) && raw.trusted) hs.push(raw.jumpM);
+  if (!hs.length) return;
+  const log = loadTrialLog().filter(e => !(e.clip === videoName && Math.abs(e.loadKg - raw.loadKg) < 0.05));
+  log.push({ clip: videoName, ts: Date.now(), loadKg: raw.loadKg, bwKg: raw.bwKg, hs });
+  try { localStorage.setItem(TRIAL_KEY, JSON.stringify(log.slice(-40))); } catch { /* private mode: graphs just won't persist */ }
+}
+$("graphClearBtn").onclick = () => {
+  try { localStorage.removeItem(TRIAL_KEY); } catch { /* ignore */ }
+  status("Graph trial history cleared — future PDFs chart only new analyses.");
+};
+
+/* ── minimal chart engine (plain canvas → JPEG, no chart library) ── */
+const PAL = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#65a30d"];
+const medArr = a => { const v = [...a].sort((x, y) => x - y); return v.length ? v[v.length >> 1] : NaN; };
+function ticksFor(lo, hi, want = 5) {
+  const span = hi - lo; if (!(span > 0)) return [lo];
+  const raw = span / want, mag = 10 ** Math.floor(Math.log10(raw)), n = raw / mag;
+  const step = (n >= 5 ? 10 : n >= 2 ? 5 : n >= 1 ? 2 : 1) * mag;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)), yFmt = v => String(Math.round(v)),
+                       series, legend, yMin, yMax, xTicks, yTicks, zeroLine }) {
+  const cw = 1000, chh = 580, L = 96, R = 30, T = legend ? 86 : 62, B = 92;
+  const c = document.createElement("canvas");
+  c.width = cw; c.height = chh;
+  const g = c.getContext("2d");
+  g.fillStyle = "#ffffff"; g.fillRect(0, 0, cw, chh);
+  const all = series.flatMap(s => s.pts).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (all.length < 2) return null;
+  let x0 = Math.min(...all.map(p => p.x)), x1 = Math.max(...all.map(p => p.x));
+  const ylo = Math.min(...all.map(p => p.y)), yhi = Math.max(...all.map(p => p.y));
+  const pad = (yhi - ylo) * 0.1 || 0.5;
+  let y0 = yMin ?? ylo - pad, y1 = yMax ?? yhi + pad;
+  if (x1 - x0 < 1e-9) { x0 -= 1; x1 += 1; } else { const p = (x1 - x0) * 0.07; x0 -= p; x1 += p; }
+  const X = v => L + (v - x0) / (x1 - x0) * (cw - L - R);
+  const Y = v => chh - B - (v - y0) / (y1 - y0) * (chh - T - B);
+  g.font = "600 24px system-ui, sans-serif"; g.fillStyle = "#0f172a"; g.textAlign = "left";
+  g.fillText(title, L - 6, 36);
+  g.lineWidth = 1; g.font = "20px system-ui, sans-serif";
+  for (const tv of (xTicks ?? ticksFor(x0, x1))) if (tv >= x0 && tv <= x1) {
+    g.strokeStyle = "#eef2f7"; g.beginPath(); g.moveTo(X(tv), T - 8); g.lineTo(X(tv), chh - B); g.stroke();
+    g.fillStyle = "#64748b"; g.textAlign = "center"; g.fillText(xFmt(tv), X(tv), chh - B + 26);
+  }
+  for (const tv of (yTicks ?? ticksFor(y0, y1))) if (tv >= y0 && tv <= y1) {
+    g.strokeStyle = "#eef2f7"; g.beginPath(); g.moveTo(L, Y(tv)); g.lineTo(cw - R, Y(tv)); g.stroke();
+    g.fillStyle = "#64748b"; g.textAlign = "right"; g.fillText(yFmt(tv), L - 10, Y(tv) + 7);
+  }
+  if (zeroLine != null && zeroLine > y0 && zeroLine < y1) {
+    g.strokeStyle = "#94a3b8"; g.setLineDash([6, 6]);
+    g.beginPath(); g.moveTo(L, Y(zeroLine)); g.lineTo(cw - R, Y(zeroLine)); g.stroke(); g.setLineDash([]);
+  }
+  g.strokeStyle = "#334155"; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(L, T - 8); g.lineTo(L, chh - B); g.lineTo(cw - R, chh - B); g.stroke();
+  g.fillStyle = "#334155"; g.font = "600 21px system-ui, sans-serif";
+  g.textAlign = "center"; g.fillText(xLabel, (L + cw - R) / 2, chh - 22);
+  g.save(); g.translate(30, (T + chh - B) / 2); g.rotate(-Math.PI / 2); g.fillText(yLabel, 0, 0); g.restore();
+  if (legend) {
+    let lx = L; g.font = "500 19px system-ui, sans-serif"; g.textAlign = "left";
+    for (const lg of legend) {
+      g.fillStyle = lg.color; g.beginPath(); g.arc(lx + 9, T - 26, 8, 0, 7); g.fill();
+      g.fillStyle = "#334155"; g.fillText(lg.label, lx + 24, T - 19);
+      lx += 34 + g.measureText(lg.label).width + 26;
+      if (lx > cw - 160) break;                     // legend overflow: stop, PDF caption explains the rest
+    }
+  }
+  for (const s of series) {
+    g.strokeStyle = s.color; g.fillStyle = s.color; g.lineWidth = 4;
+    if (s.kind === "line") {
+      g.beginPath();
+      s.pts.forEach((p, i) => i ? g.lineTo(X(p.x), Y(p.y)) : g.moveTo(X(p.x), Y(p.y)));
+      g.stroke();
+    }
+    for (const p of s.pts) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (s.kind === "mean") {
+        const x = X(p.x), y = Y(p.y);
+        if (p.bar) {                               // ±SD error bar through the mean
+          g.lineWidth = 3;
+          g.beginPath();
+          g.moveTo(x, Y(p.bar.lo)); g.lineTo(x, Y(p.bar.hi));
+          g.moveTo(x - 9, Y(p.bar.lo)); g.lineTo(x + 9, Y(p.bar.lo));
+          g.moveTo(x - 9, Y(p.bar.hi)); g.lineTo(x + 9, Y(p.bar.hi));
+          g.stroke();
+        }
+        g.beginPath(); g.moveTo(x, y - 11); g.lineTo(x + 11, y); g.lineTo(x, y + 11); g.lineTo(x - 11, y);
+        g.closePath(); g.fill();
+      } else {
+        g.beginPath(); g.arc(X(p.x), Y(p.y), 7, 0, 7); g.fill();
+      }
+    }
+  }
+  return c;
+}
+/* one dot per rep + mean ± SD diamond per load */
+function vsLoadChart(title, yLabel, vals) {
+  const byLoad = new Map();
+  for (const v of vals) (byLoad.get(v.x) ?? byLoad.set(v.x, []).get(v.x)).push(v.y);
+  const means = [...byLoad].sort((a, b) => a[0] - b[0]).map(([ld, ys]) => {
+    const m = ys.reduce((p, q) => p + q, 0) / ys.length;
+    const sd = ys.length > 1 ? Math.sqrt(ys.reduce((p, q) => p + (q - m) ** 2, 0) / (ys.length - 1)) : 0;
+    return { x: ld, y: m, bar: { lo: m - sd, hi: m + sd } };
+  });
+  return chartCanvas({
+    title, xLabel: "Added load (lb)", yLabel, xFmt: v => String(Math.round(v)),
+    series: [{ color: "#94a3b8", kind: "dots", pts: vals }, { color: "#0f172a", kind: "mean", pts: means }],
+    legend: [{ label: "each rep", color: "#94a3b8" }, { label: "mean \u00b1 1 SD", color: "#0f172a" }],
+    xTicks: means.map(m => m.x)
+  });
+}
+/* Estimated vertical ground-reaction force from hip-centre acceleration.
+   Video pose is a noisy accelerometer: heavy smoothing, sanity gates, and a
+   caption that says ESTIMATE in plain words. Shape is the signal, not digits. */
+function forceTraceChart(r) {
+  try {
+    if (!samples.length || !lastCfg) return null;
+    const G = 9.81, ppm = bodyScale(samples, lastCfg.heightCm);
+    if (!Number.isFinite(ppm) || ppm <= 0) return null;
+    const kT = lastCfg.timeScale || 1;
+    const n = samples.length, t = samples.map(s => s.t), y = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = samples[i].pts;
+      y[i] = p?.[23]?.v > 0.3 && p?.[24]?.v > 0.3 ? -(p[23].y + p[24].y) / 2 / ppm : NaN;
+    }
+    const dts = [];
+    for (let i = 1; i < n; i++) if (t[i] > t[i - 1]) dts.push(t[i] - t[i - 1]);
+    const dt = medArr(dts) || 0.033;
+    const w = Math.max(2, Math.round(0.06 / (dt * kT)));         // ~60 ms smoothing
+    const ys = new Array(n).fill(NaN);
+    for (let i = 0; i < n; i++) {
+      let s = 0, c = 0;
+      for (let j = Math.max(0, i - w); j <= Math.min(n - 1, i + w); j++)
+        if (Number.isFinite(y[j])) { s += y[j]; c++; }
+      if (c >= (w * 2 + 1) * 0.7) ys[i] = s / c;
+    }
+    const a = new Array(n).fill(NaN);
+    for (let i = 1; i < n - 1; i++) {
+      if (!Number.isFinite(ys[i - 1]) || !Number.isFinite(ys[i]) || !Number.isFinite(ys[i + 1])) continue;
+      const d0 = Math.max(1e-4, (t[i] - t[i - 1]) * kT), d1 = Math.max(1e-4, (t[i + 1] - t[i]) * kT);
+      a[i] = 2 * ((ys[i + 1] - ys[i]) / d1 - (ys[i] - ys[i - 1]) / d0) / (d0 + d1);
+    }
+    const aAbs = a.filter(Number.isFinite).map(Math.abs);
+    if (aAbs.length < 30 || medArr(aAbs) > 60) return null;       // pose jitter, not force
+    const tos = (r.reps || []).filter(x => Number.isFinite(x.t)).slice(0, 4).map(x => x.t);
+    if (!tos.length && Number.isFinite(r.ev?.takeoffT)) tos.push(r.ev.takeoffT);
+    const series = [];
+    for (const [i, t0] of tos.entries()) {
+      const pts = [];
+      for (let j = 0; j < n; j++) {
+        const ms = (t[j] - t0) * 1000 * kT;
+        if (ms < -450 || ms > 120 || !Number.isFinite(a[j])) continue;
+        const f = (a[j] + G) / G * 100;
+        if (f < -60 || f > 900) continue;
+        pts.push({ x: ms, y: f });
+      }
+      if (pts.length >= 12) series.push({ color: PAL[i % PAL.length], kind: "line", pts });
+    }
+    if (!series.length) return null;
+    const c = chartCanvas({
+      title: "Vertical force through the jump \u2014 ESTIMATED",
+      xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "vertical force, % of bodyweight",
+      yMin: -10, zeroLine: 0, xTicks: [-400, -300, -200, -100, 0, 100],
+      series, legend: series.map((s, i) => ({ label: `rep @ ${tos[i].toFixed(2)} s`, color: s.color }))
+    });
+    if (!c) return null;
+    return { c, caption: "ESTIMATE, not a force plate: derived from centre-of-mass (hip midpoint) acceleration, F \u2248 mass \u00d7 (a + g), heavily smoothed. Trust the SHAPE - countermovement unload dip, drive peak before takeoff, zero during flight - and treat exact magnitudes as rough." };
+  } catch { return null; }
+}
+/* assemble the whole set for a report */
+function buildReportCharts(r) {
+  const out = [];
+  if (!r.raw) return out;                                  // jump mode only
+  const G = 9.81, IN = 39.3701, MPH = 2.23694;
+  const log = loadTrialLog()
+    .filter(e => Math.abs((e.bwKg ?? 1e9) - r.raw.bwKg) <= 0.75 && Array.isArray(e.hs) && e.hs.length)
+    .sort((a, b) => a.ts - b.ts);
+  const trials = log.flatMap(e => e.hs.map(h => ({ e, h })));
+  const loads = [...new Set(trials.map(t => +t.e.loadKg.toFixed(1)))];
+  if (loads.length >= 2) {                                 // the three vs-load graphs
+    let c = vsLoadChart("Jump height vs. load", "jump height (in)", trials.map(t => ({ x: kgToLb(t.e.loadKg), y: t.h * IN })));
+    if (c) out.push({ c, caption: "Every compliant rep in your saved jump history on this device. One grey dot per rep; the black diamond is the mean at that load with \u00b11 SD bars - short bars mean your reps were consistent at that weight." });
+    c = vsLoadChart("Power vs. load (relative to body mass)", "est. mean power (W/kg)", trials.map(t => {
+      const v0 = Math.sqrt(2 * G * t.h);
+      return { x: kgToLb(t.e.loadKg), y: (t.e.bwKg + t.e.loadKg) * G * v0 / t.e.bwKg };
+    }));
+    if (c) out.push({ c, caption: "Mean propulsive power estimate (mass \u00d7 g \u00d7 takeoff velocity), scaled per kg of bodyweight - the fair axis for comparing athletes or your own sessions at different weights. The tallest diamond marks your best power load." });
+    c = vsLoadChart("Takeoff velocity vs. load", "takeoff velocity (mph)", trials.map(t => ({ x: kgToLb(t.e.loadKg), y: Math.sqrt(2 * G * t.h) * MPH })));
+    if (c) out.push({ c, caption: "Takeoff velocity from flight time (v = \u221a(2gh)). How much speed you keep as the bar climbs is your force profile in one picture - a flat line means strength, a steep drop means speed or stamina is the limiter." });
+  }
+  /* all jumps at one load (or across sets): height per rep, one line per clip */
+  const clips = log.slice(-8);
+  const repSeries = clips.map((e, i) => ({
+    color: PAL[i % PAL.length],
+    label: `${String(e.clip || "clip").replace(/\.[a-z0-9]+$/i, "").slice(0, 20)} \u00b7 ${kgToLb(e.loadKg).toFixed(0)} lb`,
+    pts: e.hs.map((h, j) => ({ x: j + 1, y: h * IN }))
+  })).filter(s => s.pts.length);
+  const nPts = repSeries.reduce((n, s) => n + s.pts.length, 0);
+  if (nPts >= 2) {
+    const maxRep = Math.max(...repSeries.map(s => s.pts.length));
+    const c = chartCanvas({
+      title: "Jump height by rep \u2014 each line is one clip (set)",
+      xLabel: "rep number within the clip", yLabel: "jump height (in)",
+      xTicks: Array.from({ length: maxRep }, (_, i) => i + 1), xFmt: v => String(Math.round(v)),
+      series: repSeries.map(s => ({ color: s.color, kind: "line", pts: s.pts })),
+      legend: repSeries
+    });
+    if (c) out.push({ c, caption: "Sloping down across a line = fatigue within the set; the next line starting back up = you recovered between sets. Use it to pick how many reps you can do before quality - not just height - drops." });
+  }
+  const ft = forceTraceChart(r);
+  if (ft) out.push(ft);
+  return out;
+}
+
 $("pdfBtn").onclick = async () => {
   if (!lastReport || pdfBusy) return;
   pdfBusy = true; $("pdfBtn").disabled = true;
@@ -2734,6 +2963,26 @@ $("pdfBtn").onclick = async () => {
         doc.setFont("helvetica", "bold"); setText(x.compliant ? [22, 163, 74] : [220, 38, 38]);
         doc.text(pdfSafe(x.compliant ? "COMPLIANT" : "REJECTED: " + x.why), M + 118, y + 3.4);
         y += 6;
+      }
+      y += 3;
+    }
+
+    /* Load–performance graphs — dot per rep, mean ± SD per load, per-set rep
+       lines, and the estimated force trace. Built from the raw numbers on the
+       report plus the saved trial history; skipped entirely if data is thin. */
+    const charts = buildReportCharts(r);
+    if (charts.length) {
+      section("Load\u2013performance graphs");
+      for (const ch of charts) {
+        const iw = 150, ih = iw * ch.c.height / ch.c.width;
+        const cl = wrap(ch.caption, W - 2 * M);
+        if (y + ih + cl.length * 3.3 + 8 > H - 18) { doc.addPage(); y = M; }
+        doc.addImage(ch.c.toDataURL("image/jpeg", 0.92), "JPEG", M, y, iw, ih);
+        doc.setDrawColor(203, 213, 225); doc.setLineWidth(0.3); doc.rect(M, y, iw, ih);
+        y += ih + 1.6;
+        doc.setFont("helvetica", "normal"); doc.setFontSize(8.2); setText(sub);
+        doc.text(cl, M, y + 2.6);
+        y += cl.length * 3.3 + 4.5;
       }
       y += 3;
     }
@@ -2902,6 +3151,7 @@ $("analyzeBtn").onclick = async () => {
       : aMode === "burpee" ? analyzeBurpee(samples, cfg)
       : analyzeJump(samples, { ...cfg, view: cfg.view });
     lastReport.gate = gate;
+    if (aMode === "jump") logJumpTrial(lastReport);   // feeds the load graphs in the PDF
     {
       const lines = [...gate.warns.map(w => "⚠ " + w), ...gate.unavailable.map(u => "Not fully supported: " + u + ".")];
       lastReport.feedback.unshift({
