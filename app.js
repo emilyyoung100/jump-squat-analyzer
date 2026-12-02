@@ -1510,7 +1510,7 @@ function analyzeSquat(samples, cfg) {
     /* The movement-curve graph draws the paper's squat signal — body-centre
        height above the floor line, zeroed at standing — so it must use these
        same arrays rather than re-derive a baseline of its own. */
-    geom: { hipHm: hip, base, ppm, floorY, bottomIdx: bottoms, depthCm },
+    geom: { hipHm: hip, base, ppm, floorY, bottomIdx: bottoms, depthCm, nearAir },
     metrics: [
       ...trimMetrics(),
       ["Reps detected", String(bottoms.length), `${compliantN} met the protocol rules` + (compliantN < bottoms.length ? " — see breakdown" : "")],
@@ -2531,29 +2531,66 @@ function movementCurve(rep) {
         : "Grey dashed = the ideal squat wave at YOUR tempo: from standing (180\u00b0 knee) down to thigh-parallel (\u2248100\u00b0) and back to full extension, same depth every rep. Blue = your measured knee angle. Waves that turn early = shallow reps; growing gaps between successive bottoms = depth fading with fatigue.";
 
       /* Squats get a second, body-centre view: hip height above the floor line,
-         zeroed at standing. That is the signal the depth metric itself is
-         measured from, so the graph and the "Hip drop below standing" number
-         can never disagree — and it shows something the knee angle cannot,
-         whether she returns to full extension between reps. */
+         zeroed at the athlete's OWN full-extension line. That is the paper's
+         squat signal (body-centre height), and it shows what the knee angle
+         cannot — whether she returns to full extension between reps. */
       let cBody = null, capBody = "";
       if (!isPush) {
         const gm = Array.isArray(rep.geom?.hipHm) && rep.geom.hipHm.length === samples.length &&
           Number.isFinite(rep.geom.base) ? rep.geom : null;
         if (gm) {
-          const pts = [];
+          /* Full-extension line: the hip level she MAINTAINS at the top of the
+             trace — the most populated 2 cm band just under the 98th percentile
+             of GROUNDED values. The depth metric's percentile baseline sits a few
+             cm low when a window holds barely any standing time, and the whole
+             blue wave then floats above the ideal; a single pose spike must not
+             set the line either, hence modal band over the max. Feet-off-floor
+             frames are excluded, or a jump in the clip would become "standing". */
+          const grounded = [];
           for (let i = 0; i < samples.length; i++)
-            if (Number.isFinite(gm.hipHm[i])) pts.push({ x: samples[i].t * kT, y: (gm.hipHm[i] - gm.base) * 100 });
+            if (Number.isFinite(gm.hipHm[i]) && !(gm.nearAir && gm.nearAir[i])) grounded.push(gm.hipHm[i]);
+          let standLine = gm.base, standHow = "depth-metric baseline (fallback)";
+          if (grounded.length >= 8) {
+            const srt = [...grounded].sort((a, b) => a - b);
+            const top = srt[Math.min(srt.length - 1, Math.floor(srt.length * 0.98))];
+            const band = grounded.filter(v => v >= top - 0.10);
+            const bins = new Map();
+            for (const v of band) {
+              const b = Math.floor((v - top) / 0.02);
+              bins.set(b, (bins.get(b) || 0) + 1);
+            }
+            let bestB = null, bestN = 0;
+            for (const [b, n] of bins) if (n > bestN) { bestN = n; bestB = b; }
+            if (bestB !== null && bestN >= 3) {
+              standLine = band.reduce((s, v) => (Math.floor((v - top) / 0.02) === bestB ? s + v : s), 0) / bestN;
+              standHow = `full-extension line (${bestN} frames held within 2 cm of it)`;
+            }
+          }
+          /* Grounded frames are the squat trace; airborne ones are drawn apart
+             so a jump inside a squat clip stays visible without dragging the
+             squat waves flat or pretending to be a rep. */
+          const pts = [], airPts = [];
+          for (let i = 0; i < samples.length; i++) {
+            if (!Number.isFinite(gm.hipHm[i])) continue;
+            const p = { x: samples[i].t * kT, y: (gm.hipHm[i] - standLine) * 100 };
+            (gm.nearAir && gm.nearAir[i] ? airPts : pts).push(p);
+          }
           const dip = Math.max(10, Math.min(45, (lastCfg.heightCm || 170) * 0.15));
           const idealB = pts.length >= 8
             ? idealDepthWaveTemplate(dip, tA, halfDown, halfUp, pts[0].x, pts.at(-1).x) : [];
+          curveDiag.standLine = standHow;
           if (pts.length >= 8 && idealB.length >= 4) {
             cBody = chartCanvas({
               title: "Body-centre (hip) height through the reps \u2014 you vs. ideal",
-              xLabel: "time (s)", yLabel: "hip height vs. standing (cm, estimated)", zeroLine: 0,
-              series: [{ color: "#94a3b8", dash: [14, 10], pts: idealB }, { color: "#2563eb", pts }],
-              legend: [{ label: `ideal rep (${dip.toFixed(0)} cm hip drop)`, color: "#94a3b8" }, { label: "you (measured)", color: "#2563eb" }]
+              xLabel: "time (s)", yLabel: "hip height vs. full extension (cm, estimated)", zeroLine: 0,
+              series: [{ color: "#94a3b8", dash: [14, 10], pts: idealB },
+                       { color: "#2563eb", pts },
+                       ...(airPts.length >= 2 ? [{ color: "#cbd5e1", dash: [3, 6], pts: airPts }] : [])],
+              legend: [{ label: `ideal rep (${dip.toFixed(0)} cm hip drop)`, color: "#94a3b8" },
+                       { label: "you (feet down)", color: "#2563eb" },
+                       ...(airPts.length >= 2 ? [{ label: "feet off floor \u2014 not reps", color: "#cbd5e1" }] : [])]
             });
-            capBody = `Grey dashed = perfect-depth reps at YOUR tempo: hips fall about ${dip.toFixed(0)} cm below the standing line (15% of your height) and come all the way back to it, identical every rep. Blue = your hip midpoint above the detected floor line — the same measurement the "Hip drop below standing" metric uses. Read the troughs: a blue bottom above the dashed trough is a shallow rep; bottoms stepping progressively higher are depth lost to fatigue; a wave that never reaches the zero line means she is not standing fully between reps.`;
+            capBody = `Grey dashed = perfect-depth reps at YOUR tempo: hips fall about ${dip.toFixed(0)} cm below your full-extension line (15% of your height) and come all the way back up to it, identical every rep. Blue = your hip midpoint above the detected floor line, zeroed at the height you HOLD at the top of the clip (feet-down frames only). Read the troughs: a blue bottom above the dashed trough is a shallow rep; bottoms stepping progressively higher are depth lost to fatigue; a wave that never reaches the zero line means you are not standing fully between reps. Frames where the feet leave the floor (a jump in this clip) are left out — a jump is not a squat rep.`;
           }
         }
       }
