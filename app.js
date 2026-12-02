@@ -3124,6 +3124,31 @@ const loadPdfLib = () => loadPdfLib.p ??= new Promise((res, rej) => {
   document.head.appendChild(s);
 });
 
+
+/* Charts must go into the PDF as JPEG, not the PNG the screen uses. jsPDF copies
+   JPEG bytes straight through, but for a PNG — whose canvas export always carries
+   an alpha channel — it unpacks the pixels and stores raw scanlines plus a second
+   soft-mask image, which turned a 70 KB graph into 1.2 MB of report. Flattening
+   onto white first is required, since JPEG has no transparency, and at q0.92 the
+   lines and labels come out identical to the screen at the size we print them. */
+function chartForPdf(dataUrl) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = im.naturalWidth || im.width;
+      c.height = im.naturalHeight || im.height;
+      const g = c.getContext("2d");
+      g.fillStyle = "#ffffff";
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(im, 0, 0);
+      res(c.toDataURL("image/jpeg", 0.92));
+    };
+    im.onerror = () => rej(new Error("chart image would not load"));
+    im.src = dataUrl;
+  });
+}
+
 /* ── Snapshot frames for the PDF ───────────────────────────────────────────
    Each feedback cue carries the clip time (f.t) it was judged at. For the
    report we pause on that exact frame, blit the decoded picture plus the
@@ -3284,10 +3309,10 @@ $("pdfBtn").onclick = async () => {
 
     /* Movement curve — the SAME figure the screen draws (ideal template dashed
        over the measured trace), rebuilt here from the same samples through the
-       same function, so the PDF and the page can never disagree. PNG, full page
-       width, caption wrapped underneath. If the clip had too little clean data
-       for an honest graph, movementCurve returns null and the section is simply
-       absent — a missing graph must never cost the user their report. */
+       same function, so the PDF and the page can never disagree. Embedded as a
+       JPEG at full page width, caption wrapped underneath. If the clip had too
+       little clean data for an honest graph, movementCurve returns null and the
+       section is simply absent — a missing graph must never cost the report. */
     let curve = null;
     try { curve = movementCurve(r); } catch { curve = null; }
     if (curve && typeof curve.url === "string" && curve.url.startsWith("data:image")) {
@@ -3298,12 +3323,12 @@ $("pdfBtn").onclick = async () => {
                        ...(curve.url2 ? [{ url: curve.url2, cap: curve.cap2 }] : [])]) {
         try {
           const capL = wrap(g.cap || "", W - 2 * M);
-          need(ih + 6);
-          doc.addImage(g.url, "PNG", M, y, iw, ih);
+          need(ih + 6 + capL.length * 3.3 + 5);          // figure keeps its caption with it
+          doc.addImage(await chartForPdf(g.url), "JPEG", M, y, iw, ih);
           doc.setDrawColor(226, 232, 240); doc.setLineWidth(0.3); doc.rect(M, y, iw, ih);
           y += ih + 2.6;
           doc.setFont("helvetica", "normal"); doc.setFontSize(8.2); setText(sub);
-          doc.text(capL, M, y + 2.4);
+          doc.text(capL.map(pdfSafe), M, y + 2.4);
           y += capL.length * 3.3 + 5;
         } catch { /* an image that will not embed must not sink the report */ }
       }
