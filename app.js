@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.6 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.8.7 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -2820,20 +2820,30 @@ function pushFigures(rep, kT) {
     }
   }
   let halfDown = dn.length ? medArr(dn) : NaN, halfUp = up.length ? medArr(up) : NaN;
-  if (!(halfDown > 0) || !(halfUp > 0)) {                     // no top events: use the rep period
-    const gaps = per.slice(1).map((g, i) => (g.t - per[i].t) * kT).filter(x => x > 0.3);
-    const h = gaps.length ? Math.max(0.25, medArr(gaps) / 2) : 0.6;
-    if (!(halfDown > 0)) halfDown = h;
-    if (!(halfUp > 0)) halfUp = h;
-  }
   const bot = rule.bottomLimit, gate = rule.topGateUsed ?? rule.topGate;
-  /* A single-rep clip would otherwise show one dashed V; add the same wave one period
-     either side so the dashed reference reads as a repeating rep, not a lone notch. */
-  const period = halfDown + halfUp;
+  /* No top events were placed (a lone slow rep rarely leaves the analyzer anything to
+     bracket), so time the half-reps off the trace being plotted itself: the last pass
+     through the gate before the bottom is where the descent started, the first pass
+     after it is where the ascent ended. A dashed wave at a textbook 1.2 s cadence laid
+     over an 8-second rep is a lie at plot scale - one honest V, or none at all. */
+  if (!(halfDown > 0) || !(halfUp > 0)) {
+    for (const g of per) {
+      const tb = g.t * kT;
+      let tD = NaN, tU = NaN;
+      for (let i = 0; i < tArr.length; i++) {
+        if (aArr[i] >= gate && tArr[i] < tb && tb - tArr[i] < 10) tD = tArr[i];
+        if (!Number.isFinite(tU) && aArr[i] >= gate && tArr[i] > tb && tArr[i] - tb < 10) tU = tArr[i];
+      }
+      if (!(halfDown > 0) && Number.isFinite(tD) && tb - tD > 0.15) halfDown = tb - tD;
+      if (!(halfUp > 0) && Number.isFinite(tU) && tU - tb > 0.15) halfUp = tU - tb;
+    }
+    if (halfDown > 0 && !(halfUp > 0)) halfUp = halfDown;   // one half seen: mirror it
+    if (halfUp > 0 && !(halfDown > 0)) halfDown = halfUp;
+  }
+  const idealMeasured = halfDown > 0 && halfUp > 0;
   const centres = per.map(g => g.t * kT);
-  if (centres.length === 1) for (const k of [-1, 1]) centres.push(centres[0] + k * period);
   const raw = [];
-  for (const tc of centres) {
+  if (idealMeasured) for (const tc of centres) {
     for (const [f, y] of [[-halfDown, 180], [-halfDown / 2, (180 + bot) / 2], [0, bot],
                           [halfUp / 2, (180 + bot) / 2], [halfUp, 180]]) {
       const x = tc + f;
@@ -2848,10 +2858,10 @@ function pushFigures(rep, kT) {
     title: `Elbow angle on the ${gm.side === "left" ? "left" : "right"} side \u2014 you vs. the rule`,
     xLabel: "time (s)", yLabel: "elbow angle (\u00b0)",
     yMin: 40, yMax: 200, yTicks: [60, 90, 120, 150, 180],
-    series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal },
+    series: [...(ideal.length > 1 ? [{ color: "#94a3b8", dash: [14, 10], pts: ideal }] : []),
              hline(bot, "#d97706"), hline(gate, "#059669"),
              { color: "#2563eb", pts: you, maxGap: tGap }],
-    legend: [{ label: `legal rep at your tempo (bottom ${bot}\u00b0)`, color: "#94a3b8" },
+    legend: [...(ideal.length > 1 ? [{ label: `legal rep at your tempo (bottom ${bot}\u00b0)`, color: "#94a3b8" }] : []),
              { label: `you \u00b7 ${gm.side} side`, color: "#2563eb" },
              { label: `rule: bottom \u2264${bot}\u00b0`, color: "#d97706" },
              { label: `rule: gate \u2265${gate}\u00b0`, color: "#059669" }]
@@ -2861,8 +2871,11 @@ function pushFigures(rep, kT) {
     `${gm.sideConf?.left?.toFixed(2) ?? "?"} vs ${gm.sideConf?.right?.toFixed(2) ?? "?"}). The far side is hidden by the torso in a side-on clip, and ` +
     `averaging a guessed arm into a real one would report an arm that does not exist. Amber dashed = the ${bot}\u00b0 bottom limit and green dashed = the ` +
     `${gate}\u00b0 extension gate: those are the two lines the pass rule actually checks, so a rep whose wave turns above the amber line, or whose crest ` +
-    `never reaches the green one, is the rep the breakdown marks \u2717. Grey dashed = a legal rep at YOUR tempo (descent ${(halfDown * 1000).toFixed(0)} ms, ` +
-    `ascent ${(halfUp * 1000).toFixed(0)} ms, from the events the analysis placed), drawn only to show the shape a passing rep has between those two lines. ` +
+    `never reaches the green one, is the rep the breakdown marks \u2717. ` +
+    (idealMeasured
+      ? `Grey dashed = a legal rep at YOUR tempo (descent ${(halfDown * 1000).toFixed(0)} ms, ascent ${(halfUp * 1000).toFixed(0)} ms, timed off this clip's own measured ` +
+        `descent and ascent), drawn only to show the shape a passing rep has between those two lines. `
+      : `No dashed reference rep is drawn: the trace never clearly returns to the gate around a bottom, so no tempo was measured and an invented one would be a guess. `) +
     `Gaps in the blue are frames where the arm was not clearly visible \u2014 they are left unconnected rather than guessed.` +
     (gm.armReadable === false
       ? ` NOTE ON THIS CLIP: the blue trace barely moves (${Number.isFinite(gm.armSpread) ? gm.armSpread.toFixed(0) : "?"}\u00b0 across the whole set), which means ` +
@@ -2886,7 +2899,7 @@ function pushFigures(rep, kT) {
              { color: "#d97706", pts: [{ x: 0.6, y: rule.sagMax }, { x: per.length + 0.4, y: rule.sagMax }] },
              { color: "#d97706", pts: [{ x: 0.6, y: -rule.pikeMax }, { x: per.length + 0.4, y: -rule.pikeMax }] }],
     legend: [{ label: "chord offset (signed)", color: "#2563eb" },
-             { label: "break angle at the hip", color: "#64748b" },
+             { label: "break angle at the hip (smoothness only \u2014 not a gate)", color: "#64748b" },
              { label: `rule: \u00b1${rule.sagMax}\u00b0 / \u00b1${rule.pikeMax}\u00b0`, color: "#d97706" }]
   });
   const capLine =
@@ -2901,7 +2914,7 @@ function pushFigures(rep, kT) {
   if (!cElbow && !cLine) { curveDiag.reason = "push-up graphs: chart could not be drawn from this data"; return null; }
   curveDiag.reason = `rendered (push-up: elbow trace on the ${gm.side} side vs the ${bot}\u00b0/${gate}\u00b0 rule lines` +
     (cLine ? `, chord offset on ${per.length} reps vs \u00b1${rule.sagMax}\u00b0` : "") +
-    `, ${you.length} frames, ideal period ${(halfDown + halfUp).toFixed(2)} s)`;
+    `, ${you.length} frames, ideal ${idealMeasured ? `period ${(halfDown + halfUp).toFixed(2)} s` : "tempo unmeasurable (no dashed rep drawn)"})`;
   const out = cElbow ? { url: cElbow.toDataURL("image/png"), cap: capElbow }
                      : { url: cLine.toDataURL("image/png"), cap: capLine };
   if (cElbow && cLine) { out.url2 = cLine.toDataURL("image/png"); out.cap2 = capLine; }
