@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.4 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.8.5 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
 
 /* ---------- landmark indices ---------- */
 const LM = {
@@ -558,11 +558,39 @@ function findWindow(sims, mode, dur) {
   let tA = null, tB = null, how = "";
 
   if (mode === "pushup") {
-    const el = smooth(sims.map(s => (ang(s.pts[LM.L_SHO], s.pts[LM.L_ELB], s.pts[LM.L_WRI]) +
-                                     ang(s.pts[LM.R_SHO], s.pts[LM.R_ELB], s.pts[LM.R_WRI])) / 2), 3);
+    /* A push-up window is where an arm folds — or, when the wrists are lost (which is what
+       floor work does to that landmark), where the shoulders keep coming back down. The
+       old test averaged the two arms: from the side the far arm hides behind the torso, so
+       an honest set of reps could read as one straight arm and the clip trimmed to
+       nothing. The method answers that occlusion by measuring ONE side; the window takes
+       the other half of the same lesson and counts EITHER arm folding. */
+    const armFold = (p, a, b, c) => (p[a]?.v > 0.3 && p[b]?.v > 0.3 && p[c]?.v > 0.3)
+      ? ang(p[a], p[b], p[c]) : NaN;
+    const rawEl = sims.map(s => {
+      const L = armFold(s.pts, LM.L_SHO, LM.L_ELB, LM.L_WRI), R = armFold(s.pts, LM.R_SHO, LM.R_ELB, LM.R_WRI);
+      return Number.isFinite(L) && Number.isFinite(R) ? Math.min(L, R) : (Number.isFinite(L) ? L : R);
+    });
+    const seenEl = rawEl.filter(Number.isFinite);
+    const gapVal = seenEl.length ? med(seenEl) : NaN;      // NaN when NO arm is readable anywhere
+    const el = smooth(rawEl.map(v => Number.isFinite(v) ? v : (Number.isFinite(gapVal) ? gapVal : 180)), 3);
     const lows = [];
     for (let i = 1; i < n - 1; i++) if (el[i] < PUSHUP_BOTTOM_DEG && el[i] <= el[i - 1] && el[i] <= el[i + 1]) lows.push(i);
-    if (lows.length) { tA = times[lows[0]]; tB = times[lows.at(-1)]; how = `${lows.length} rep${lows.length > 1 ? "s" : ""} found`; }
+    if (lows.length) { tA = times[lows[0]]; tB = times[lows.at(-1)]; how = `${lows.length} arm-fold${lows.length > 1 ? "s" : ""} found`; }
+    else {
+      /* No readable fold anywhere: the shoulder's own travel, the signal the rating itself
+         places its reps on. Two clean down-and-back-up moves are enough to call a window. */
+      const shY = smooth(sims.map(s => mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]).y), 3);
+      const half = Math.max(3, Math.round(0.4 / Math.max(1e-3, (times[1] - times[0]) || 0.033)));
+      const thr = Math.max(4, 0.02 * bodyPx);
+      const dips = [];
+      for (let i = 1; i < n - 1; i++) {
+        if (!(shY[i] >= shY[i - 1] && shY[i] >= shY[i + 1])) continue;          // pixel y grows down
+        const a = Math.max(0, i - half), b = Math.min(n - 1, i + half);
+        if (shY[i] - Math.min(...shY.slice(a, b + 1)) < thr) continue;
+        dips.push(i);
+      }
+      if (dips.length >= 2) { tA = times[dips[0]]; tB = times[dips.at(-1)]; how = `${dips.length} shoulder travels found`; }
+    }
   } else if (mode === "squat") {
     /* A squat window is where the HIP DIPS, not where the feet leave the floor:
        on a clip containing both a jump and squats, a flight-based window would
@@ -731,13 +759,40 @@ async function sampleVideo(fpsReq, mode, doTrim) {
   samplesInfo = {
     requested: fpsReq, source: srcFps, capped, budgetHit, truncated,
     effective: realFps ? Math.round(realFps) : 0,
-    frames: out.length, scanned: all.length, trim, seg
+    frames: out.length, scanned: all.length, trim, seg,
+    /* Where the landmarking pass actually got to, in clip seconds, against where it was
+       asked to go. Auto-trimming a clip later is a disclosed choice; a pass that never
+       reached the end of the clip is a hole in the measurement, and a report that does not
+       say so can read as a verdict on a whole set when it describes the first two seconds. */
+    passFrom: all.length ? all[0].t : 0, passTo: all.length ? all.at(-1).t : 0, passTarget: dur,
+    budgetMs
   };
   return out;
 }
 
+/* Did the pose pass cover the clip, or stop part-way? Null when it got to the end —
+   including a clip that was later auto-trimmed, which is a disclosed cut, not a hole. */
+function passCoverage() {
+  const si = samplesInfo;
+  if (!si || !Number.isFinite(si.passTarget) || !si.scanned) return null;
+  const reached = Math.max(0, si.passTo - si.passFrom);
+  if (reached >= si.passTarget * 0.9) return null;
+  return {
+    reached, target: si.passTarget, scanned: si.scanned,
+    hardStop: !!si.budgetHit, frac: si.passTarget > 0 ? reached / si.passTarget : 0
+  };
+}
+
 const trimMetrics = () => {
   const rows = [];
+  const cov = passCoverage();
+  if (cov) rows.push([
+    "Analysis window", `the pass reached ${cov.reached.toFixed(2)} s of ${cov.target.toFixed(1)} s`,
+    (cov.hardStop
+      ? `the pose pass stopped at its own time limit after ${cov.scanned} frames — a guard against a hang, not a judgement on the clip `
+      : `the pass landed ${cov.scanned} frames and the decoder stopped delivering the rest `) +
+    `· EVERYTHING BELOW DESCRIBES THAT PART ONLY. Lower the Sample rate (15 fps covers a long clip on any machine) or record a shorter set, then run it again.`
+  ]);
   if (samplesInfo?.seg) {
     const s = samplesInfo.seg;
     rows.push(["Exercise segment", `${s.from.toFixed(1)}–${s.to.toFixed(1)} s`,
@@ -863,8 +918,13 @@ function qualityGate(samples, cfg, mode) {
       warns.push(`Your profile says “${cfg.view}” view but the clip reads as ${viewDetected}. Angles like trunk lean and squat depth are only valid from a true side view — ${viewDetected === "front" ? "either re-film from the side, or expect view-dependent metrics to be flagged." : "check the camera position or update the profile."}`);
   } else {
     const upright = med(samples.map(s => Math.abs(mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]).y - mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]).y) / ppm));
+    /* "The body never lies down" is a claim about the frames that were landmarked. If the
+       pose pass stopped a couple of seconds in, the plank may well be later in the file, so
+       the blocker says how far the pass actually got instead of pronouncing on the clip. */
+    const cov = passCoverage();
+    const covTail = cov ? ` What was read here covers only the first ${cov.reached.toFixed(1)} s of the ${cov.target.toFixed(1)} s this run was asked to look at, so the floor work may well be further in — lower the Sample rate and try again before re-filming.` : "";
     if (upright > 0.35)
-      blockers.push(`Cannot measure: no horizontal (plank) position appears in this clip — the body stays upright, so it does not contain a push-up set. Retake: start recording once you are already on the floor, camera at floor height from the side, whole body in frame.`);
+      blockers.push(`Cannot measure: no horizontal (plank) position appears in this clip — the body stays upright, so it does not contain a push-up set. Retake: start recording once you are already on the floor, camera at floor height from the side, whole body in frame.${covTail}`);
   }
   if (mode === "burpee") {
     const loYg = samples.map(s => footLowY(s.pts));
@@ -1874,186 +1934,455 @@ function analyzeBurpee(samples, cfg) {
 /* =========================================================
    PUSH-UP ANALYSIS
 ========================================================= */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+/* topGate/bottomLimit = elbow angles · chordMax/sagMax/pikeMax/breakAllow = degrees ·
+   motionPx/motionL/motionY = the descent/ascent onset threshold (px, body lengths, excursion) */
+const PUSH_RULE = { topGate: 145, bottomLimit: 105, chordMax: 16, sagMax: 14, pikeMax: 14, breakAllow: 10, motionPx: 6, motionL: 0.025, motionY: 0.18 };
+const PUSH_RULE_INCLINE = 158;   // the paper's extension gate for the incline variant
+
 function analyzePushUp(samples, cfg) {
   const n = samples.length;
   if (n < 15) throw "Not enough data — record at least 3 full push-up reps.";
   let ppm = bodyScale(samples, cfg.heightCm);
-
-  let elbowL = smooth(perFrame(samples, p => ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI])), 5);
-  let elbowR = smooth(perFrame(samples, p => ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])), 5);
-  let elbow = elbowL.map((e, i) => (e + elbowR[i]) / 2);
-  const bodyH = cfg.heightCm / 100;
-
-  // rep cycles: top >150°, bottom <110°
-  const bottoms = [], tops = [];
-  let prev = elbow[0];
-  for (let i = 2; i < n - 2; i++) {
-    const isBot = elbow[i] < 110 && elbow[i] <= elbow[i - 1] && elbow[i] <= elbow[i + 1];
-    const isTop = elbow[i] > 150 && elbow[i] >= elbow[i - 1] && elbow[i] >= elbow[i + 1];
-    if (isBot && (bottoms.length === 0 || i - bottoms.at(-1) > 4)) bottoms.push(i);
-    if (isTop && (tops.length === 0 || i - tops.at(-1) > 4)) tops.push(i);
-  }
-  const reps = Math.min(bottoms.length, Math.max(0, tops.length - (tops[0] < (bottoms[0] ?? 1e9) ? 1 : 0)));
-  if (bottoms.length === 0) throw "No push-up reps detected — lower until elbows pass 90° and keep the whole body in frame.";
-
-  /* ---- Landmark cleanup: hands, feet and knees do not move in a push-up set ----
-     MediaPipe routinely loses floor-level landmarks — the wrist snaps to the moving
-     head (from the side, the face sits right above the hands), and a drifting ankle
-     corrupts the body line and the pixel scale. But hands, feet and knees are static
-     through a set, so anchor each contact landmark to its median position over the
-     rep frames and snap any excursion beyond ~10 cm back to the anchor. Frames
-     outside the reps (the standing pads) are left untouched, and the scale, elbow
-     angles and everything downstream are then recomputed on the cleaned landmarks. */
-  {
-    const repFr = [...new Set(bottoms.concat(tops))];
-    const anchor = (idx, tol) => {
-      const a = { x: med(repFr.map(i => samples[i].pts[idx].x)), y: med(repFr.map(i => samples[i].pts[idx].y)) };
-      for (const i of repFr) {
-        const p = samples[i].pts[idx];
-        if (dist(p, a) > tol) samples[i].pts[idx] = { ...p, x: a.x, y: a.y };
-      }
-    };
-    const tol = 0.10 * ppm;
-    for (const i of [LM.L_WRI, LM.R_WRI, LM.L_ANK, LM.R_ANK, LM.L_HEE, LM.R_HEE, LM.L_KNE, LM.R_KNE]) anchor(i, tol);
-    ppm = bodyScale(samples, cfg.heightCm);   // re-scale with the cleaned feet
-    elbowL = smooth(perFrame(samples, p => ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI])), 5);
-    elbowR = smooth(perFrame(samples, p => ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])), 5);
-    elbow = elbowL.map((e, i) => (e + elbowR[i]) / 2);
-  }
-
-  /* ---- Push-up position: standard (toes) vs knee variation ----
-     The knee variation holds the hip-knee-ankle sharply bent and unchanging while the
-     torso stays horizontal; standard keeps the legs straight. The body is always
-     MEASURED on the posture it actually holds — the Position filter decides whether
-     the clip is accepted and how the rep is labelled/coached, not what the geometry
-     reads — so a knee push-up never gets flagged for a "broken" ankle-hip line. */
-  const knL = smooth(perFrame(samples, p => ang(p[LM.L_HIP], p[LM.L_KNE], p[LM.L_ANK])), 5);
-  const knR = smooth(perFrame(samples, p => ang(p[LM.R_HIP], p[LM.R_KNE], p[LM.R_ANK])), 5);
-  const kn = knL.map((a, i) => (a + knR[i]) / 2);
-  const knMed = med(kn);
-  const torsoFlat = med(bottoms.map(i => {
-    const p = samples[i].pts;
-    return Math.abs(mid(p[LM.L_SHO], p[LM.R_SHO]).y - mid(p[LM.L_HIP], p[LM.R_HIP]).y) / ppm;
-  })) < 0.25;                                    // shoulder↔hip vertical offset: plank ~0.1 m, standing > 0.45 m
-  /* Clearance of the knees above the floor, which is read from the planted hands and
-     toes. Decisive and angle-independent: knee position ≈ 0–5 cm, a straight-plank
-     push-up floats the knees 15–30 cm off the floor — and unlike the knee angle it
-     is not distorted when the athlete works on her toes. */
-  const kneeClear = med(bottoms.map(i => {
-    const p = samples[i].pts;
-    const floorY = Math.max(...[LM.L_WRI, LM.R_WRI, LM.L_HEE, LM.R_HEE, LM.L_FOO, LM.R_FOO, LM.L_KNE, LM.R_KNE].map(k => p[k].y));
-    return (floorY - mid(p[LM.L_KNE], p[LM.R_KNE]).y) / ppm;
-  }));
-  const votes = [(knMed < 140), (kneeClear < 0.07), torsoFlat].filter(Boolean).length;
-  const measured = votes >= 2 ? "knee" : "standard";   // 2 of 3 cues decide: bent knee, knee on floor, level torso
-  const variant = (cfg.variant && cfg.variant !== "auto") ? cfg.variant : measured;
-  if (variant === "knee" && votes === 0 && knMed > 150)
-    throw "No knee push-ups detected in this clip — the legs stayed straight throughout. Switch Position to 'Auto-detect' or 'Standard (toes)' and press Analyze again.";
-
-  // plank quality: hip deviation from shoulder→support line at bottoms
-  // (support point = ankle for standard, the knee for the knee variation)
-  const sags = bottoms.map(i => {
-    const p = samples[i].pts, sh = mid(p[LM.L_SHO], p[LM.R_SHO]), hp = mid(p[LM.L_HIP], p[LM.R_HIP]);
-    const an = measured === "knee" ? mid(p[LM.L_KNE], p[LM.R_KNE]) : mid(p[LM.L_ANK], p[LM.R_ANK]);
-    const L = dist(sh, an); if (L < 1) return 0;
-    const t = Math.max(0, Math.min(1, ((hp.x - sh.x) * (an.x - sh.x) + (hp.y - sh.y) * (an.y - sh.y)) / (L * L)));
-    const proj = { x: sh.x + t * (an.x - sh.x), y: sh.y + t * (an.y - sh.y) };
-    return (dist(hp, proj) / ppm); // meters of deviation
-  });
-  const hipLine = med(sags); // <0.04 great
-  const lineName = measured === "knee" ? "Shoulder-hip-knee" : "Shoulder-hip-ankle";
-  const bodyAng = bottoms.map(i => {
-    const p = samples[i].pts;
-    const sup = measured === "knee" ? mid(p[LM.L_KNE], p[LM.R_KNE]) : mid(p[LM.L_ANK], p[LM.R_ANK]);
-    return ang(mid(p[LM.L_SHO], p[LM.R_SHO]), mid(p[LM.L_HIP], p[LM.R_HIP]), sup);
-  });
-  const minBodyAng = Math.min(...bodyAng);
-
-  const depths = bottoms.map(i => elbow[i]);
-  const depthMed = med(depths);
-  const symmetry = med(bottoms.map(i => Math.abs(elbowL[i] - elbowR[i])));
-
-  // tempo (slow-mo files are time-stretched — convert to real seconds)
   const kT = cfg.timeScale || 1;
-  const repTimes = [];
-  for (let k = 1; k < bottoms.length; k++) repTimes.push((samples[bottoms[k]].t - samples[bottoms[k - 1]].t) * kT);
-  const tempo = repTimes.length ? med(repTimes) : null;
+  const shoMid = s => mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]);
 
-  // lockout at top
-  const topMed = tops.length ? med(tops.map(i => elbow[i])) : 180;
+  /* ── STEP 1 · clean the contact landmarks ───────────────────────────────────
+     Hands, feet and knees do not move through a push-up set, but MediaPipe routinely
+     loses them: from the side the wrist snaps onto the head (the face sits right above
+     the hands) and a drifting ankle corrupts the body line. Anchor each contact point
+     to its median over the working frames and snap excursions beyond ~10 cm back. */
+  const elbowBoth = () => {
+    const L = smooth(perFrame(samples, p => ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI])), 5);
+    const R = smooth(perFrame(samples, p => ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])), 5);
+    return { L, R, mean: L.map((e, i) => (e + R[i]) / 2) };
+  };
+  let eb = elbowBoth();
+  {
+    const rough = [];
+    for (let i = 2; i < n - 2; i++)
+      if (eb.mean[i] < 110 && eb.mean[i] <= eb.mean[i - 1] && eb.mean[i] <= eb.mean[i + 1] &&
+          (rough.length === 0 || i - rough.at(-1) > 4)) rough.push(i);
+    if (rough.length >= 2) {
+      const repFr = [...new Set(rough)];
+      const anchor = (idx, tol) => {
+        const a = { x: med(repFr.map(i => samples[i].pts[idx].x)), y: med(repFr.map(i => samples[i].pts[idx].y)) };
+        for (const i of repFr) {
+          const p = samples[i].pts[idx];
+          if (dist(p, a) > tol) samples[i].pts[idx] = { ...p, x: a.x, y: a.y };
+        }
+      };
+      const tol = 0.10 * ppm;
+      for (const i of [LM.L_WRI, LM.R_WRI, LM.L_ANK, LM.R_ANK, LM.L_HEE, LM.R_HEE, LM.L_KNE, LM.R_KNE]) anchor(i, tol);
+      ppm = bodyScale(samples, cfg.heightCm);
+      eb = elbowBoth();
+    }
+  }
+  const elbowL = eb.L, elbowR = eb.R;
 
-  // hand vs shoulder (front-view only meaningful; report offset anyway with caveat)
-  const handOff = med(samples.map(s => {
-    const sh = mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), wr = mid(s.pts[LM.L_WRI], s.pts[LM.R_WRI]);
-    return (wr.x - sh.x) / ppm * 100;
+  /* ── STEP 2 · ONE side, chosen once for the whole clip ──────────────────────
+     The method measures the sagittal-plane angle on the side whose landmarks carry
+     the higher mean confidence rather than averaging the two sides: from the side on
+     the far side is occluded by the torso, and averaging a good arm with a guessed one
+     reports an arm that does not exist. Ties are broken by which arm actually moves. */
+  const sideIds = { left: [LM.L_SHO, LM.L_ELB, LM.L_WRI, LM.L_HIP, LM.L_KNE, LM.L_ANK],
+                    right: [LM.R_SHO, LM.R_ELB, LM.R_WRI, LM.R_HIP, LM.R_KNE, LM.R_ANK] };
+  const conf = ids => avg(ids.map(i => avg(samples.map(s => s.pts[i]?.v ?? 0))));
+  const sideConf = { left: conf(sideIds.left), right: conf(sideIds.right) };
+  const spread = a => Math.max(...a) - Math.min(...a);
+  const side = Math.abs(sideConf.left - sideConf.right) < 0.02
+    ? (spread(elbowL) >= spread(elbowR) ? "left" : "right")
+    : (sideConf.left > sideConf.right ? "left" : "right");
+  const elbow = side === "left" ? elbowL : elbowR;
+  const elbowOther = side === "left" ? elbowR : elbowL;
+
+  /* ── STEP 3 · the ruler: no push-up measure is expressed in metres ─────────
+     Every length is a ratio against the MEDIAN shoulder-to-support pixel distance —
+     shoulder-to-ankle on the toes, shoulder-to-knee on the knee variation — which is
+     exactly what removes the scale error the jump and squat measures carry: moving the
+     camera, or typing a different stature, cannot change the verdict by a degree. */
+  const supportOf = (s, which) => which === "knee" ? mid(s.pts[LM.L_KNE], s.pts[LM.R_KNE])
+                                                   : mid(s.pts[LM.L_ANK], s.pts[LM.R_ANK]);
+  /* Position (standard vs knee variation) is decided first: it changes the ruler, the
+     support point and the load, so a knee push-up is never marked down for a "broken"
+     ankle line. Three independent cues, two of three decide. */
+  const knAng = smooth(perFrame(samples, p => (ang(p[LM.L_HIP], p[LM.L_KNE], p[LM.L_ANK]) +
+                                               ang(p[LM.R_HIP], p[LM.R_KNE], p[LM.R_ANK])) / 2), 5);
+  const roughBot = roughBottoms(samples, elbow, n);
+  const floorRef = roughBot.length ? roughBot : Array.from({ length: n }, (_, i) => i);
+  const kneeClear = med(floorRef.map(i => {
+    const p = samples[i].pts;
+    const fy = Math.max(...[LM.L_WRI, LM.R_WRI, LM.L_HEE, LM.R_HEE, LM.L_FOO, LM.R_FOO, LM.L_KNE, LM.R_KNE].map(k => p[k].y));
+    return (fy - mid(p[LM.L_KNE], p[LM.R_KNE]).y) / ppm;
   }));
+  const torsoFlat = med(floorRef.map(i => Math.abs(shoMid(samples[i]).y - mid(samples[i].pts[LM.L_HIP], samples[i].pts[LM.R_HIP]).y) / ppm)) < 0.25;
+  const votes = [(med(knAng) < 140), (kneeClear < 0.07), torsoFlat].filter(Boolean).length;
+  const measured = votes >= 2 ? "knee" : "standard";
+  const variant = (cfg.variant && cfg.variant !== "auto") ? cfg.variant : measured;
+  if (variant === "knee" && votes === 0 && med(knAng) > 150)
+    throw "No knee push-ups detected in this clip — the legs stayed straight throughout. Switch Position to 'Auto-detect' or 'Standard (toes)' and press Analyze again.";
+  const supKind = measured === "knee" ? "knee" : "ankle";
+  const Lpx = med(samples.map(s => dist(shoMid(s), supportOf(s, supKind)))) || 1;
 
-  const depthScore = ramp(depthMed, [[70, 100], [92, 96], [100, 82], [112, 52], [135, 26]]);
-  const plankScore = ramp(hipLine - (minBodyAng > 160 ? 0 : 0.015), [[0.02, 100], [0.045, 82], [0.07, 60], [0.11, 32], [0.16, 20]]);
-  const symScore = clamp01(1 - symmetry / 25) * 100;
-  const lockScore = ramp(topMed, [[130, 40], [150, 68], [167, 100]]);
-  const tempoScore = tempo === null ? 80 : ramp(tempo, [[0.3, 50], [0.75, 70], [1.1, 100], [4.6, 100], [6, 80], [9, 70]]);
+  /* ── STEP 4 · the five instants per rep, found on SHOULDER HEIGHT ───────────
+     The method segments on the elbow angle but places the BOTTOM at the extremum of
+     the smoothed shoulder-height series: the shoulder is the part a rep actually
+     moves, and it stays measurable when the wrist does not (the wrist is the landmark
+     floor work breaks most often). Descent/ascent onset uses the displacement
+     threshold max(6 px, 0.025·L, 0.18·excursion) the method specifies. */
+  const shY = smooth(samples.map(s => shoMid(s).y), 5);
+  const dt = (samples.at(-1).t - samples[0].t) / Math.max(1, n - 1) || 0.033;
+  /* Δy in that threshold means HOW FAR A REP TRAVELS, not the range of the whole window:
+     a set where the athlete drifts forward as she fatigues, or the camera angle shifts, has
+     a wide window with ordinary reps inside it, and 18% of the window range would reject
+     every one of them. So Δy is the depth of the athlete's OWN typical dip. */
+  const halfWin = Math.max(3, Math.round(0.45 / Math.max(1e-3, dt)));
+  const dipPx = dipProminences(shY, halfWin);
+  const excursion = dipPx.length ? med(dipPx) : (Math.max(...shY) - Math.min(...shY));
+  const motion = Math.max(PUSH_RULE.motionPx, PUSH_RULE.motionL * Lpx, PUSH_RULE.motionY * excursion);
+  /* Is the arm measurable at all? Floor work hides the far arm behind the torso and snaps the
+     wrist onto the head, and an elbow angle that never moves is not a straight arm— it is an
+     unreadable one. The segmentation is the shoulder's, so the fold is used to REJECT dips
+     only when the arm really is readable; otherwise the shape of the body decides. */
+  const quant = (arr, p) => { const s = [...arr].sort((x, y) => x - y);
+                              return s[Math.min(s.length - 1, Math.max(0, Math.round(p * (s.length - 1))))]; };
+  const armSpread = quant(elbow, 0.95) - quant(elbow, 0.05);
+  const armReadable = armSpread >= 25;
+  const flatAt = i => Math.abs(shoMid(samples[i]).y - mid(samples[i].pts[LM.L_HIP], samples[i].pts[LM.R_HIP]).y) < 0.35 * Lpx;
+  const bottoms = findShoulderBottoms(shY, motion, dt, elbow, { armReadable, flatAt });
+  if (bottoms.length === 0) {
+    /* Two different failures wear the same face here. One is "you did not do the reps"; the
+       other is "the tracker could not see the body at all", and telling an athlete to descend
+       deeper when their file is unreadable is a wrong diagnosis in a confident voice. If the
+       shoulders move a few percent of a body length across the WHOLE clip, it is the second
+       one, and it is called what it is. */
+    const travelL = (Math.max(...shY) - Math.min(...shY)) / Lpx;
+    /* A still skeleton has two opposite causes, and the fix is opposite for each. Either the
+       file really is unreadable, or the landmarking never REACHED the reps: the pass ran out
+       of its time limit after a couple of seconds of a long clip and everything after that
+       was never looked at. Sending someone off to buy a tripod when their own machine simply
+       needed a lower sample rate is a wrong diagnosis in a confident voice, so the report
+       checks which one it is before it opens its mouth. */
+    const si = (typeof samplesInfo !== "undefined" && samplesInfo) ? samplesInfo : null;
+    const covS = si && Number.isFinite(si.passTarget) && si.scanned ? (si.passTo - si.passFrom) : Infinity;
+    const cutShort = Number.isFinite(covS) && covS < si.passTarget * 0.9;
+    if (travelL < 0.04)
+      throw cutShort
+        ? `Nothing was measured because nothing was seen: this run only landmarked ${covS.toFixed(1)} s of a ${si.passTarget.toFixed(1)} s clip (${si.scanned} frames${si.budgetHit ? ", stopped by the pose pass's own time limit" : ", after which the decoder stopped cooperating"}), and inside that fragment the shoulders travel ${(travelL * 100).toFixed(1)}% of a body length. So this is not a shallow push-up, and not necessarily a bad recording either — the analysis never reached your reps. Lower the Sample rate (15 fps covers a long clip on any machine) or record 10–15 s of nothing but push-ups, then run it again; only if a pass over the WHOLE clip still shows this little shoulder travel is the file the problem.`
+        : `The pose track barely moves in this clip — the shoulders travel ${(travelL * 100).toFixed(1)}% of a body length across the whole window, which is not a shallow push-up but a skeleton the tracker could not follow. Nothing can be scored from it, and the fix is the recording, not the form: fill the frame with the whole body, add light, hold the camera still, and press Convert if this is an iPhone .MOV. Run the same clip on the Burpee tab: if that also reads a still body, the file is the problem, not the athlete.`;
+    throw "No push-up reps detected — the shoulders never travelled down and back up by a measurable amount. Lower until the elbows pass 90°, keep the whole body in frame, and film from the side.";
+  }
 
+  /* Top of each rep: the frame with the straightest elbow before and after the bottom.
+     The gate is what makes a rep count; how far past it you go is the lockout score. */
+  const shYmin = Math.min(...shY);
+  const spans = bottoms.map((b, k) => {
+    const a = k === 0 ? 0 : bottoms[k - 1];
+    const c = k === bottoms.length - 1 ? n - 1 : bottoms[k + 1];
+    const open = { a, b: b - 1 }, close = { a: b + 1, c };
+    const best = (w) => {
+      let bi = -1, bv = -Infinity;
+      for (let i = Math.max(0, w.a); i <= Math.min(n - 1, w.b); i++) if (elbow[i] > bv) { bv = elbow[i]; bi = i; }
+      return bi < 0 ? null : { i: bi, v: bv };
+    };
+    const t0 = best(open), t1 = best(close);
+    const top = !t0 ? t1 : !t1 ? t0 : (t0.v >= t1.v ? t0 : t1);
+    /* How completely the shoulders come back up at this top, in body lengths (0 = all the way
+       to the highest shoulder in the clip). When the arm cannot be read, this is what a
+       lockout IS: the body returning to the top of the rep. */
+    const topResidual = top ? (shY[top.i] - shYmin) / Lpx : NaN;
+    /* onsets, per the method's displacement threshold, measured from this top to the bottom */
+    let descT = null, ascT = null;
+    if (t0) for (let i = t0.i; i <= b; i++) if (shY[i] - shY[t0.i] >= motion) { descT = i; break; }
+    if (t1) for (let i = b; i <= t1.i; i++) if (shY[t1.i] - shY[i] >= motion) { ascT = i; break; }
+    return { b, a, c, top, t0, t1, descT, ascT, topResidual };
+  }).filter(sp => sp.top);
+  if (!spans.length) throw "No push-up reps detected — no lockout was visible between the descents, so no repetition can be bounded.";
+
+  /* ── STEP 5 · measure every rep the way Fig. 4(b) draws it ──────────────── */
+  const sd = arr => { const m = avg(arr); return Math.sqrt(avg(arr.map(v => (v - m) ** 2)) || 0); };
+  const geom = [];
+  for (let k = 0; k < spans.length; k++) {
+    const sp = spans[k];
+    const s = samples[sp.b].pts;
+    const sh = shoMid(samples[sp.b]), hp = mid(s[LM.L_HIP], s[LM.R_HIP]), an = supportOf(samples[sp.b], supKind);
+    /* depth, both ways the method reports it: the elbow angle at the bottom, and the
+       vertical offset of the shoulder relative to the elbow over body length — what a
+       test administrator watches, because a rule about depth is a rule about the BODY
+       descending, not about a joint angle. Plus how far the body actually came down. */
+    const elbowAt = elbow[sp.b];
+    const pSide = samples[sp.b].pts[side === "left" ? LM.L_ELB : LM.R_ELB];
+    const shSide = samples[sp.b].pts[side === "left" ? LM.L_SHO : LM.R_SHO];
+    const depthBody = Math.abs(pSide.y - shSide.y) / Lpx;
+    const dropBody = Number.isFinite(sp.top?.v) ? Math.max(0, (shY[sp.b] - shY[sp.top.i])) / Lpx : null;
+    /* the BREAK angle: the departure of the hip-to-support segment from the straight
+       extension of the shoulder-to-hip segment. A straight body reads zero whatever the
+       body's overall inclination, which is why it is not disturbed by the camera angle. */
+    const brk = Math.max(0, 180 - ang(sh, hp, an));
+    /* the CHORD OFFSET: the hip's VERTICAL distance from the shoulder-to-support line,
+       turned into an angle as atan(offset / body length). Signed, positive DOWNWARD, so
+       a sagging hip and a piked one are different answers and not one big number. */
+    const chord = (() => {
+      const L2 = dist(sh, an) ** 2; if (L2 < 1) return 0;
+      const t = ((hp.x - sh.x) * (an.x - sh.x) + (hp.y - sh.y) * (an.y - sh.y)) / L2;
+      return Math.atan((hp.y - (sh.y + t * (an.y - sh.y))) / Lpx) * 180 / Math.PI;
+    })();
+    /* consistency over the whole rep (bottom to bottom): hip wobble is how much the
+       shoulder→hip offset moves, shoulder wobble is jerk (second difference), both
+       normalised by body length so they respond to wobble and not to how deep you are */
+    const offs = [];
+    for (let i = Math.max(0, sp.a); i <= Math.min(n - 1, sp.c); i++)
+      offs.push((shoMid(samples[i]).y - mid(samples[i].pts[LM.L_HIP], samples[i].pts[LM.R_HIP]).y) / Lpx);
+    const hipWobble = offs.length > 3 ? sd(offs) : 0;
+    let sw = 0, swN = 0;
+    for (let i = Math.max(1, sp.a); i < Math.min(n - 1, sp.c); i++) { sw += Math.abs(shY[i + 1] - 2 * shY[i] + shY[i - 1]); swN++; }
+    const shWobble = swN ? sw / swN / Lpx : 0;
+    /* one repetition = one top to the next: that is the period a coach counts, and it is
+       not inflated by the standing pad at the end of the clip */
+    const nx = spans[k + 1];
+    const tempo = sp.top && nx && nx.top ? (samples[nx.top.i].t - samples[sp.top.i].t) * kT : null;
+    const topElbow = sp.top ? sp.top.v : NaN;
+    const bad = [];
+    /* An arm that cannot be read cannot fail an arm rule. Both elbow rules need a visible
+       arm; when the clip does not give one, the rule that is left is the body line, and the
+       report says which part of the rule was not applied rather than judging a guess. */
+    if (armReadable && Number.isFinite(topElbow) && topElbow < PUSH_RULE.topGate)
+      bad.push(`no lockout: top elbow ${topElbow.toFixed(0)}° under the ${PUSH_RULE.topGate}° gate`);
+    if (armReadable && elbowAt > PUSH_RULE.bottomLimit)
+      bad.push(`depth: elbow ${elbowAt.toFixed(0)}° over the ${PUSH_RULE.bottomLimit}° bottom limit`);
+    if (Math.abs(chord) > PUSH_RULE.chordMax)
+      bad.push(`chord offset ${Math.abs(chord).toFixed(1)}° over the ${PUSH_RULE.chordMax}° limit`);
+    if (chord > PUSH_RULE.sagMax) bad.push(`hip sag ${chord.toFixed(1)}° over the ${PUSH_RULE.sagMax}° limit`);
+    if (-chord > PUSH_RULE.pikeMax) bad.push(`hip pike ${(-chord).toFixed(1)}° over the ${PUSH_RULE.pikeMax}° limit`);
+    /* how close this rep came to the binding body-line limit (1.0 = exactly at it), so one
+       number can rank reps by line quality and the set is judged by its WORST rep */
+    const lineWorst = Math.max(Math.abs(chord) / PUSH_RULE.chordMax,
+                               Math.max(0, chord) / PUSH_RULE.sagMax, Math.max(0, -chord) / PUSH_RULE.pikeMax);
+    geom.push({
+      t: samples[sp.b].t, i: sp.b, elbow: elbowAt, topElbow, topT: sp.top ? samples[sp.top.i].t : null,
+      depthBody, dropBody, chord, sag: Math.max(0, chord), pike: Math.max(0, -chord), brk, lineWorst,
+      topResidual: sp.topResidual,
+      hipWobble, shWobble, tempo, asym: Math.abs(elbowL[sp.b] - elbowR[sp.b]),
+      descT: sp.descT === null ? null : samples[sp.descT].t, ascT: sp.ascT === null ? null : samples[sp.ascT].t,
+      compliant: bad.length === 0, why: bad.join("; ")
+    });
+  }
+
+  /* ── STEP 6 · score it ──────────────────────────────────────────────────────
+     Depth and the body line are what the rule judges, so they carry the most weight.
+     Smoothness is the method's composite: hip wobble, shoulder wobble, and the amount
+     by which the break angle exceeds its 10° allowance — which never gates a rep. */
+  const m_ = (arr, pts) => ramp(med(arr), pts);
+  const depthMed = med(geom.map(g => g.elbow)), topMed = med(geom.map(g => g.topElbow).filter(Number.isFinite));
+  const worstLine = Math.max(...geom.map(g => g.lineWorst));
+  const excess = med(geom.map(g => Math.max(0, g.brk - PUSH_RULE.breakAllow)));
+  const symmetry = med(geom.map(g => g.asym));
+  const tempo = med(geom.map(g => g.tempo).filter(Number.isFinite));
+  /* Depth, lockout and arm symmetry are ELBOW measures, and when the elbow cannot be read
+     they are not scored from a number that happens to be there. Depth then comes from the
+     method's own second depth—the body's descent in body lengths—and lockout from how far
+     the shoulders return; symmetry, which has no shoulder-only equivalent, is left unscored
+     rather than guessed, and its weight goes back into the total. */
+  const depthScore = armReadable
+    ? m_(geom.map(g => g.elbow), [[80, 100], [92, 97], [105, 88], [115, 62], [130, 34], [150, 12]])
+    : ramp(med(geom.map(g => g.dropBody).filter(Number.isFinite)), [[0.30, 100], [0.24, 92], [0.16, 72], [0.10, 42], [0.05, 18]]);
+  const lineScore = ramp(worstLine, [[0.15, 100], [0.5, 86], [0.85, 62], [1.0, 42], [1.35, 16]]);
+  const smoothScore = Math.round((ramp(med(geom.map(g => g.hipWobble)), [[0.02, 100], [0.05, 82], [0.10, 58], [0.18, 32]]) +
+                                  ramp(med(geom.map(g => g.shWobble)), [[0.004, 100], [0.012, 84], [0.03, 58], [0.06, 32]]) +
+                                  ramp(excess, [[0, 100], [5, 86], [15, 62], [30, 36]])) / 3);
+  const lockScore = armReadable
+    ? ramp(topMed, [[120, 34], [145, 62], [160, 84], [172, 100]])
+    : ramp(med(geom.map(g => g.topResidual).filter(Number.isFinite)), [[0.005, 100], [0.02, 86], [0.05, 62], [0.10, 34]]);
+  const symScore = armReadable ? clamp01(1 - symmetry / 25) * 100 : NaN;
+  const tempoScore = Number.isFinite(tempo) ? ramp(tempo, [[0.3, 50], [0.75, 70], [1.1, 100], [4.6, 100], [6, 80], [9, 70]]) : 80;
   const subs = {
     "Depth (elbow @ bottom)": Math.round(depthScore),
-    "Body line / plank": Math.round(plankScore),
-    "Arm lockout at top": Math.round(lockScore),
-    "Left/right symmetry": Math.round(symScore),
+    "Body line (chord offset)": Math.round(lineScore),
+    "Smoothness (wobble + break)": smoothScore,
+    "Lockout at top": Math.round(lockScore),
+    "Left/right symmetry": Number.isFinite(symScore) ? Math.round(symScore) : null,
     "Tempo control": Math.round(tempoScore)
   };
-  const score = Math.round(depthScore*.3 + plankScore*.3 + lockScore*.15 + symScore*.15 + tempoScore*.1);
+  const parts = [[depthScore, .30], [lineScore, .25], [smoothScore, .15], [lockScore, .10],
+                 [Number.isFinite(symScore) ? symScore : 0, Number.isFinite(symScore) ? .10 : 0], [tempoScore, .10]];
+  const score = Math.round(parts.reduce((s, pv) => s + pv[0] * pv[1], 0) / parts.reduce((s, pv) => s + pv[1], 0));
 
-  /* Task 7 — every repetition judged on its own: evidence cells, the rule it
-     missed if rejected, and its frame for the ▶ link. Nothing is dropped. */
-  const repsArr = bottoms.map((i, k) => {
-    const tempoK = k ? (samples[i].t - samples[bottoms[k - 1]].t) * kT : null;
-    const sagK = sags[k], elb = elbow[i];
-    const bad = [];
-    if (sagK > 0.1) bad.push("hip sag");
-    if (tempoK !== null && tempoK < 0.8) bad.push("bounce tempo");
-    if (elb > 100) bad.push("shallow depth");
-    return { t: samples[i].t, cells: [`elbow ${elb.toFixed(0)}°`, `sag ${showIn(sagK * 100, 1)}`, tempoK !== null ? `${tempoK.toFixed(2)} s/rep` : "—"], compliant: !bad.length, why: bad.join(", ") };
-  });
-  const compliantN = repsArr.filter(x => x.compliant).length;
-  const repN = Math.max(bottoms.length, 1);
-  const supportFrac = measured === "knee" ? 0.55 : 0.72; // share of bodyweight the arms move
-  const totalWork = repN * cfg.bodyweightKg * 9.81 * supportFrac * 0.65; // chest travel ~0.65 of shoulder height factor
+  /* ── STEP 7 · the report ─────────────────────────────────────────────────── */
+  const medD = med(geom.map(g => g.depthBody)), medDrop = med(geom.map(g => g.dropBody).filter(Number.isFinite));
+  const pct = v => (v * 100).toFixed(1) + "% of body length";
+  const done = geom.filter(g => g.compliant).length;
+  const supportFrac = measured === "knee" ? 0.55 : 0.72;
+  const travelM = Number.isFinite(medDrop) ? medDrop * Lpx / ppm : 0.65;
+  const totalWork = geom.length * cfg.bodyweightKg * 9.81 * supportFrac * travelM;
   const minutes = (samples.at(-1).t - samples[0].t) * kT / 60;
+  const handOff = med(samples.map(s => (mid(s.pts[LM.L_WRI], s.pts[LM.R_WRI]).x - shoMid(s).x) / Lpx));
 
+  /* One row per rep. When the arm cannot be read, the row does not print arm numbers it
+     was not judged on — it prints the descent the rep WAS scored on instead. */
+  const repsArr = geom.map(g => ({
+    t: g.t,
+    cells: (armReadable
+      ? [`elbow ${g.elbow.toFixed(0)}\u00b0`, `top ${g.topElbow.toFixed(0)}\u00b0`]
+      : [`drop ${Number.isFinite(g.dropBody) ? g.dropBody.toFixed(2) : "?"} body-len`,
+         `top return ${Number.isFinite(g.topResidual) ? (g.topResidual * 100).toFixed(1) : "?"}%`]).concat([
+             `line ${g.chord >= 0 ? "+" : "\u2212"}${Math.abs(g.chord).toFixed(1)}\u00b0 ${Math.abs(g.chord) < 0.5 ? "straight" : g.chord > 0 ? "sag" : "pike"}`,
+             `break ${g.brk.toFixed(0)}\u00b0`, Number.isFinite(g.tempo) ? `${g.tempo.toFixed(2)} s/rep` : "\u2014"]),
+    compliant: g.compliant, why: g.why
+  }));
+
+  const rule = { ...PUSH_RULE, topGateUsed: (cfg.incline ? PUSH_RULE_INCLINE : PUSH_RULE.topGate), support: supKind, scale: Lpx };
   const rep = {
-    mode: measured === "knee" ? "Push-up form — knee variation" : "Push-up form", score, subs,
+    mode: measured === "knee" ? "Push-up form — knee variation" : "Push-up form", score, subs, rule,
     metrics: [
       ...trimMetrics(),
-      ["Position", measured === "knee" ? "Knee variation" : "Standard (toes)", cfg.variant === "auto" ? "auto-detected" : "user filter"],
-      ["Reps detected", String(repN), `${compliantN} met the form rules` + (compliantN < repN ? " — see breakdown" : "")],
-      ["Elbow angle @ bottom", `${depthMed.toFixed(0)}°`, depthMed <= 90 ? "full ROM ✓" : "not quite 90°"],
-      ["Elbow angle @ top", `${topMed.toFixed(0)}°`, topMed > 165 ? "full lockout ✓" : ""],
-      ["Hip line deviation", showIn(hipLine * 100, 1), hipLine < 0.04 ? "rigid plank" : "sag/pike detected"],
-      [`${lineName} angle @ bottom`, `${minBodyAng.toFixed(0)}°`, "target 170–180°"],
-      ["L/R elbow asymmetry", `${symmetry.toFixed(0)}°`, ""],
-      ["Rep tempo", tempo ? `${tempo.toFixed(2)} s/rep` : "n/a", ""],
-      ["Hand vs shoulder offset", showIn(handOff, 1), "front-view only — see note"],
-      ["Est. total work", `${(totalWork / 1000).toFixed(2)} kJ`, `${(totalWork / 1000 / Math.max(minutes, .01) / 60).toFixed(2)} W avg (if tempo used)`]
+      ["Position", measured === "knee" ? "Knee variation" : "Standard (toes)",
+        cfg.variant === "auto" ? "auto-detected — it changes the ruler and the load, not just the label" : "user filter"],
+      ["Measured on", side === "left" ? "left side" : "right side",
+        `higher mean landmark confidence (${sideConf.left.toFixed(2)} vs ${sideConf.right.toFixed(2)}) — the method measures ONE side; averaging a guessed arm in would invent one`],
+      ["Reps detected", String(geom.length), `${done} met the rule` + (done < geom.length ? " — see the breakdown" : "")],
+      ["Elbow angle @ bottom", `${depthMed.toFixed(0)}\u00b0`, armReadable
+        ? `rule: ${PUSH_RULE.bottomLimit}\u00b0 or lower` + (depthMed <= PUSH_RULE.bottomLimit ? " \u2713" : "")
+        : `NOT APPLIED \u2014 neither arm folds measurably here (${armSpread.toFixed(0)}\u00b0 of movement across the whole set), so this rule would judge a guess. Depth was scored on how far the BODY descends instead`],
+      ["Elbow angle @ top", `${topMed.toFixed(0)}\u00b0`, armReadable
+        ? `rule: the ${PUSH_RULE.topGate}\u00b0 extension gate` + (topMed >= PUSH_RULE.topGate ? " \u2713" : "")
+        : `NOT APPLIED \u2014 same reason; the lockout was scored on how far the shoulders return to the top of the rep`],
+      ["Depth — shoulder drop", Number.isFinite(medDrop) ? medDrop.toFixed(2) + " body-lengths" : "n/a",
+        "what an administrator watches: the BODY descends, not the joint angle (Fig. 4(b))"],
+      ["Depth — shoulder @ bottom", medD.toFixed(2) + " body-lengths", "the method's second depth: shoulder relative to the elbow, over body length"],
+      ["Body line (chord offset)", `${worstSide(geom).chord >= 0 ? "+" : "\u2212"}${Math.abs(worstLineChord(geom)).toFixed(1)}\u00b0 ` +
+        (worstLineChord(geom) > 0 ? "sag" : worstLineChord(geom) < 0 ? "pike" : "straight"),
+        `signed, + = sag / \u2212 = pike · limits ${PUSH_RULE.sagMax}\u00b0 sag, ${PUSH_RULE.pikeMax}\u00b0 pike, ${PUSH_RULE.chordMax}\u00b0 unsigned`],
+      ["Break angle @ hip", `${med(geom.map(g => g.brk)).toFixed(0)}\u00b0`,
+        `straight reads 0\u00b0 · the ${PUSH_RULE.breakAllow}\u00b0 allowance enters the SMOOTHNESS score only, never the pass rule`],
+      ["Hip wobble", pct(med(geom.map(g => g.hipWobble))), "SD of the shoulder\u2192hip offset across the rep"],
+      ["Shoulder wobble", pct(med(geom.map(g => g.shWobble))), "mean absolute second difference — jerk, not excursion"],
+      ["L/R elbow asymmetry", armReadable ? `${symmetry.toFixed(0)}\u00b0` : "n/a", armReadable
+        ? (side === "left" ? "right side vs measured side" : "left side vs measured side")
+        : "NOT MEASURED \u2014 the second arm is not readable in this clip, and a difference between a real arm and an unmeasured one is not a measurement. Its weight goes back into the other five sub-scores"],
+      ["Rep tempo", Number.isFinite(tempo) ? `${tempo.toFixed(2)} s/rep` : "n/a", ""],
+      ["Hand vs shoulder", pct(handOff), "front-view only — see note"],
+      ["Est. total work", `${(totalWork / 1000).toFixed(2)} kJ`,
+        `${(totalWork / 1000 / Math.max(minutes, .01) / 60).toFixed(2)} W avg · the one quantity that needs the stature scale`]
     ]
   };
-
-  rep.perspective = pushPerspective(repN, depthMed, cfg, measured);
-  /* Task 5 — cue→evidence timestamps: the sag cue points at the worst-sag rep,
-     depth/tempo cues at a mid-set bottom, lockout at a top. */
-  const evT = {
-    bottomT: samples[bottoms[Math.floor(bottoms.length / 2)]].t,
-    sagT: samples[bottoms[sags.indexOf(Math.max(...sags))]].t,
-    topT: tops.length ? samples[tops[Math.floor(tops.length / 2)]].t : null
+  rep.perspective = pushPerspective(geom.length, depthMed, cfg, measured, rule, armReadable);
+  /* Cue → frame. Each piece of advice is pinned to the rep it is ABOUT, and a rep that
+     has already illustrated one point is skipped for the next, so the report gets several
+     distinct snapshots — a sag shown on the rep that sagged, not the same bottom for all. */
+  const pickedT = [];
+  const worst = (key, worse = 1) => {
+    const arr = geom.filter(g => Number.isFinite(g[key])).sort((a, b) => (b[key] - a[key]) * worse);
+    const pick = arr.find(g => pickedT.every(t => Math.abs(t - g.t) > 0.35)) || arr[0];
+    if (pick) pickedT.push(pick.t);
+    return pick || null;
   };
-  rep.ev = evT;
-  rep.feedback = pushFeedback({ depthMed, hipLine, minBodyAng, symmetry, tempo, topMed, handOff, repN, score, cfg, measured, variant, lineName });
-  const AREA_T = { Depth: evT.bottomT, "Body line": evT.sagT, Lockout: evT.topT, Tempo: evT.bottomT, Symmetry: evT.bottomT };
-  rep.feedback.forEach(f => { if (f.t === undefined) f.t = AREA_T[f.area] ?? null; });
+  const worstDepth = worst("elbow"), sagR = worst("sag"), pikeR = worst("pike");
+  const wobR = worst("hipWobble"), lowTop = worst("topElbow", -1), asymR = worst("asym");
+  const fastRep = worst("tempo", -1) || worstDepth;
+  rep.ev = {
+    bottomT: worstDepth.t, topT: lowTop?.topT ?? lowTop?.t ?? null, sagT: sagR?.t ?? null,
+    pikeT: pikeR?.t ?? null, wobbleT: wobR?.t ?? null, tempoT: fastRep?.t ?? worstDepth.t,
+    asymT: asymR?.t ?? null
+  };
+  rep.feedback = pushFeedback({
+    geom, depthMed, topMed, worstLine, symmetry, tempo, handOff, repN: geom.length, score, cfg,
+    measured, variant, lineName: `Shoulder\u2013hip\u2013${supKind}`, rule, armReadable, armSpread,
+    sag: sagR, pike: pikeR, wob: wobR, lowTop, fastRep
+  });
+  const AREA_REP = { Depth: worstDepth, Smoothness: wobR, Symmetry: armReadable ? asymR : null,
+                     Position: worstDepth, Tempo: fastRep,
+                     Lockout: lowTop && { t: lowTop.topT ?? lowTop.t },
+                     "Body line": (sagR && (!pikeR || sagR.lineWorst >= pikeR.lineWorst)) ? sagR : (pikeR || sagR) };
+  rep.feedback.forEach(f => { if (f.t === undefined) f.t = AREA_REP[f.area]?.t ?? null; });
+  /* what the graphs are drawn from: the trace the RULE was judged on (one side), the
+     shoulder-height signal the reps were placed on, the ruler, and every rep's measures */
+  rep.geom = {
+    side, sideConf, Lpx, scaleName: `shoulder\u2192${supKind} (median, pixels)`, support: supKind,
+    armReadable, armSpread,
+    bottoms: geom.map(g => g.t), tops: geom.map(g => g.topT), per: geom,
+    elbowTrace: elbow, shTrace: shY, motion
+  };
   rep.reps = repsArr;
   return rep;
 }
 
-function pushPerspective(reps, depth, cfg, variant = "standard") {
+/* How deep each shoulder dip goes: for every local LOWEST shoulder (pixel y grows down),
+   the drop from the highest point around it. Used twice — once to learn how deep this
+   athlete's reps really are, once to decide whether a candidate dip is one of them. */
+function dipProminences(shY, half) {
+  const n = shY.length, out = [];
+  for (let i = 1; i < n - 1; i++) {
+    if (!(shY[i] >= shY[i - 1] && shY[i] >= shY[i + 1])) continue;
+    const a = Math.max(0, i - half), b = Math.min(n - 1, i + half);
+    out.push(shY[i] - Math.min(...shY.slice(a, b + 1)));
+  }
+  return out;
+}
+/* Bottoms: the extrema of the smoothed shoulder height that are really reps. A candidate
+   must clear the method's displacement threshold, so a plank hold or a walk across the mat
+   produces no reps instead of imaginary ones. Where the arm CAN be read, an arm that never
+   folded disqualifies a dip; where it cannot, the body being floor-shaped is what counts.
+   (opts is read inside the body, not in the signature: the test rig extracts this function
+   by counting braces from the first `{` it sees, and a default object literal is a trap.) */
+function findShoulderBottoms(shY, motion, dt, elbow, opts) {
+  const opt = opts || {};
+  const armReadable = opt.armReadable !== false;
+  const flatAt = typeof opt.flatAt === "function" ? opt.flatAt : null;
+  const n = shY.length, half = Math.max(3, Math.round(0.45 / Math.max(1e-3, dt)));
+  const out = [];
+  for (let i = 1; i < n - 1; i++) {
+    if (!(shY[i] >= shY[i - 1] && shY[i] >= shY[i + 1])) continue;
+    const a = Math.max(0, i - half), c = Math.min(n - 1, i + half);
+    const high = Math.min(...shY.slice(a, c + 1));              // the top either side of it
+    if (shY[i] - high < motion) continue;                       // never really went down
+    const w = Math.max(2, Math.round(0.25 / Math.max(1e-3, dt)));
+    const fold = Math.max(...elbow.slice(Math.max(0, i - w), Math.min(n, i + w + 1))) -
+                 Math.min(...elbow.slice(Math.max(0, i - w), Math.min(n, i + w + 1)));
+    if (armReadable ? fold < 15 : !(flatAt ? flatAt(i) : true)) continue;
+    if (out.length && i - out.at(-1) < half) { if (shY[i] > shY[out.at(-1)]) out[out.length - 1] = i; continue; }
+    out.push(i);
+  }
+  return out;
+}
+/* A coarse elbow-minimum pass, used only to find the working frames to clean and to
+   decide the position (standard vs knees) before the real segmentation runs. */
+function roughBottoms(samples, elbow, n) {
+  const out = [];
+  for (let i = 2; i < n - 2; i++)
+    if (elbow[i] < 110 && elbow[i] <= elbow[i - 1] && elbow[i] <= elbow[i + 1] &&
+        (out.length === 0 || i - out.at(-1) > 4)) out.push(i);
+  return out;
+}
+/* the rep whose body line is furthest from straight, with its sign, for the metric row */
+function worstSide(geom) {
+  return geom.reduce((b, g) => (b === null || Math.abs(g.chord) > Math.abs(b.chord) ? g : b), { chord: 0 });
+}
+function worstLineChord(geom) { return worstSide(geom).chord; }
+
+function pushPerspective(reps, depth, cfg, variant, rule = PUSH_RULE, armReadable = true) {
   const rows = [];
   const fit = {
     beginner: "average untrained adult manages 5–10 half-depth push-ups",
@@ -2061,8 +2390,20 @@ function pushPerspective(reps, depth, cfg, variant = "standard") {
     advanced: "trained athletes: 30–50+ strict reps",
     elite: "military/elite fitness standards: 60–100+ in a set"
   };
-  rows.push({ tier: "info", txt: `Benchmark — ${fit[cfg.level]}. You performed ${reps} detected rep(s)${depth > 90 ? " (not yet full depth)" : " at full depth — the depth is what separates a 'push-up' from a *training* push-up"}.` });
-  if (variant === "knee") rows.push({ tier: "info", txt: `The knee variation loads the arms with roughly 50–55% of bodyweight (standard ≈ 65%), so knee-rep counts don't compare directly against toes-back standards — grade the position on how rigid the knee→hip→shoulder line stays, not on the number.` });
+  rows.push({ tier: "rule", txt:
+    `THE RULE THIS SCORE APPLIES (the method's own numbers, so the verdict is auditable): counted as a rep only if ` +
+    `the elbow reaches the ${rule.topGate}\u00b0 extension gate at a top, the elbow comes to ${rule.bottomLimit}\u00b0 or lower at the bottom, ` +
+    `and the hip stays within ${rule.chordMax}\u00b0 of the shoulder\u2192${rule.support} line with no more than ${rule.sagMax}\u00b0 of sag or ` +
+    `${rule.pikeMax}\u00b0 of pike. The break angle at the hip does NOT gate a rep: its ${rule.breakAllow}\u00b0 allowance feeds the ` +
+    `smoothness score only. Every length is a ratio of the median shoulder\u2192${rule.support} distance in the frame, so no push-up ` +
+    `number here depends on how far the camera stood or on the stature typed in.` +
+    (armReadable ? "" :
+     ` IN THIS CLIP the two elbow rules could NOT be checked \u2014 neither arm folds measurably \u2014 so the verdict below rests on the ` +
+     `body line, the wobbles and the tempo, and depth and lockout were judged on how far the BODY travels instead.`) });
+  rows.push({ tier: "info", txt: !armReadable
+    ? `Benchmark — ${fit[cfg.level]}. You performed ${reps} counted rep(s); the set was judged on how far the body descends rather than on an elbow angle, because this clip does not let the arm be read.`
+    : `Benchmark — ${fit[cfg.level]}. You performed ${reps} counted rep(s)${depth > rule.bottomLimit ? `, at a bottom elbow angle of ${depth.toFixed(0)}\u00b0 — short of the ${rule.bottomLimit}\u00b0 the rule asks for` : ` at ${depth.toFixed(0)}\u00b0 elbow, inside the rule — the depth is what separates a 'push-up' from a *training* push-up`}.` });
+  if (variant === "knee") rows.push({ tier: "info", txt: `The knee variation loads the arms with roughly 50–55% of bodyweight (standard ≈ 65%) and is measured against the shoulder→knee line, so knee-rep counts do not compare directly against toes-back standards — grade the position on how rigid that line stays, not on the number.` });
   else rows.push({ tier: "info", txt: `Perspective for the average person: push-up capacity is one of the strongest simple markers of cardiovascular & functional fitness on record (a 2019 Harvard study: men doing 40+ push-ups had dramatically lower cardiac-event risk). It's also the safest upper-body exercise you can do anywhere.` });
   rows.push({ tier: "info", txt: `For lifters: full-ROM push-ups build the scapular control and lower-back bracing that carry into bench press and overhead press. Quality reps with a rigid plank beat double the sloppy count.` });
   return rows;
@@ -2071,50 +2412,66 @@ function pushPerspective(reps, depth, cfg, variant = "standard") {
 function pushFeedback(m) {
   const F = [];
   const add = (level, area, tip) => F.push({ level, area, tip });
-  const knee = m.measured === "knee";
+  const knee = m.measured === "knee", R = m.rule;
 
   if (m.cfg.variant === "standard" && knee)
-    add("info", "Position", `You filtered for Standard (toes), but this clip shows the knee variation — the body line was still measured against the knee→shoulder line so the flags stay honest. Switch Position to Auto (or Knee) if that matches what you did.`);
+    add("info", "Position", `You filtered for Standard (toes), but this clip shows the knee variation — it was measured against the shoulder→knee line so the flags stay honest. Switch Position to Auto (or Knee) if that matches what you did.`);
   if (m.cfg.variant === "knee" && !knee)
     add("info", "Position", `You filtered for the knee variation, but the legs look straight through this clip — it was analyzed as standard. Re-check the video, or switch Position to Auto.`);
 
-  if (m.depthMed > 110) add("bad", "Depth", `You stopped ${Math.round(m.depthMed - 90)}° short of 90° elbow. Lower until your chest is a fist off the floor — half reps build half muscle. If you can't hold depth with a flat back, do incline push-ups on a bench/chair and progress down weekly.`);
-  else if (m.depthMed > 90) add("ok", "Depth", `Close — bottom elbow angle ${m.depthMed.toFixed(0)}°, a few degrees shy of parallel-upper-arm. One more centimetre per week and you'll pass the 90° mark.`);
-  else add("good", "Depth", `Full depth (${m.depthMed.toFixed(0)}° elbows) — chest to fist-height is exactly right; that's where the pec stretch and growth live.`);
-
-  if (m.hipLine > 0.1) add("bad", "Body line", knee
-    ? `Hips dropped ${showIn(m.hipLine * 100, 1)} below the shoulder-knee line — the pelvis collapsed under the brace, and the lumbar spine takes load the arms should. Fix: squeeze glutes HARD, brace abs like you're about to be punched, and shrink the set — 6 reps with the knee→hip→shoulder line locked beat 20 saggy ones.`
-    : `Hips dropped ${showIn(m.hipLine * 100, 1)} out of the shoulder-ankle line — that's a 'banana back'. Every sag rep is lumbar spine taking load the arms should. Fix: squeeze glutes HARD, brace abs, and shrink the set — a 6-rep plank-perfect set beats 20 saggy ones. Regress to knee push-ups until the line holds.`);
-  else if (m.hipLine > 0.04) add("warn", "Body line", `Slight hip drift (${showIn(m.hipLine * 100, 1)}). Usually the first sign the core is fatiguing — end the set when the drift appears, or do 3 shorter sets.`);
-  else add("good", "Body line", knee
-    ? `Clean knee-position plank: hip deviation only ${showIn(m.hipLine * 100, 1)}. Knee-hip-shoulder stayed one straight line — that rigidity is exactly what the knee variation is meant to train.`
-    : `Textbook plank: hip deviation only ${showIn(m.hipLine * 100, 1)}. Ear-shoulder-hip-ankle stayed a straight line — that rigidity is the whole point of the push-up.`);
-
-  if (m.minBodyAng < 150) add("warn", "Body line", `${m.lineName} angle closed to ${m.minBodyAng.toFixed(0)}° at the bottom (hip pike or sag). Target a rigid 170–180°.`);
-
-  if (m.topMed < 145) add("ok", "Lockout", `You didn't reach full elbow lockout at the top (${m.topMed.toFixed(0)}°). Push the floor away until arms click straight and shoulders round slightly forward — full lockout completes the serratus work.`);
-
-  if (m.symmetry > 15) add("warn", "Symmetry", `Arms differed by ${m.symmetry.toFixed(0)}° at the bottom — one side is doing more work. Check which side drifts; add slow unilateral-weight (shift chest toward one arm) push-ups, and re-test from the opposite camera side to rule out perspective error.`);
-  else add("good", "Symmetry", `Arms worked evenly (${m.symmetry.toFixed(0)}° difference).`);
-
-  if (m.tempo && m.tempo < 0.8) add("warn", "Tempo", `${m.tempo.toFixed(2)} s/rep is a bounce, not a rep. Own the descent: 2 s down, 1 cm pause at bottom, explode up. Slow eccentrics are where most of the strength & hypertrophy signal comes from.`);
-  else if (m.tempo) add("good", "Tempo", `Controlled ${m.tempo.toFixed(2)} s tempo — quality cadence.`);
-
-  add("info", "Hand & head position", `Hand offset read ${showIn(m.handOff, 1)} from the shoulder line (only meaningful on a front-view clip; side-view can't judge it). Rule of thumb: hands just outside shoulder width, fingers forward, thumbs near chest-line. Head neutral — eyes on a spot ~12 in ahead of your hands, chin tucked slightly; don't drop the head toward the floor or crane the neck forward.`);
-  add("info", "Elbow path", `Keep elbows at ~20–45° from the torso (arrow shape). Flaring to a 'T' loads the shoulder capsule; this camera can check your sagittal plane, film a front clip to audit elbow flare.`);
-  if (knee) {
-    if (m.score >= 80 && m.hipLine < 0.04) add("info", "Programming", `The knee line is locked in (${m.score}/100) — that's the signal to progress: start each set with 1–2 standard toes-back reps, then finish the set on knees, and grow the toes-back count weekly. Keep the hips braced the whole way.`);
-    else if (m.score < 70) add("info", "Programming", `Progression: 4 sets of your perfect-rep count on knees (stop the set the moment the hip line drifts), 3×/week; retest with this app in 3 weeks — the goal is a rigid knee→hip→shoulder line before adding toes-back reps.`);
-    else add("info", "Programming", `Solid knee work (${m.score}/100). Tighten the last few reps — end each set one rep before the hip line drifts, 4 sets 3×/week, and retest in 3 weeks.`);
+  /* depth — the rule's own number, quoted (or, when the arm cannot be read, the descent) */
+  const ARMs = m.armReadable !== false;
+  const dropTxt = (() => { const d = med(m.geom.map(g => g.dropBody).filter(Number.isFinite));
+                           return Number.isFinite(d) ? d.toFixed(2) + " body-lengths" : "an unmeasurable distance"; })();
+  if (!ARMs) {
+    const d = med(m.geom.map(g => g.dropBody).filter(Number.isFinite));
+    if (Number.isFinite(d) && d < 0.16)
+      add("ok", "Depth", `Neither arm folds measurably in this clip, so depth was judged the way a test administrator watches it — by how far the BODY comes down: about ${dropTxt} of shoulder-to-support length. That is short of a full rep (a chest-a-fist-off descent is roughly 0.30), and the two elbow rules were left unapplied rather than guessed. Lower until the chest is a fist off the floor; a clip shot a little higher and to the side would also let the arms be read.`);
+    else
+      add("good", "Depth", `The body descends about ${dropTxt} of shoulder-to-support length — a full descent. The arm could not be read in this clip, so the ${R.bottomLimit}\u00b0 elbow rule was left unapplied rather than judged on a guessed joint angle; the body line and the wobbles carry the rating.`);
   }
-  else if (m.score < 70) add("info", "Programming", `Progression: 4 sets of your perfect-rep count (stop the set the moment form breaks), 3×/week; retest with this app in 3 weeks — add load via backpack once you clear 20 strict reps.`);
-  else add("info", "Programming", `Form is solid (${m.score}/100). Next level: deficit push-ups (hands on blocks, +2–3 in depth), 3-sec eccentric, or weighted vest 3×8 — then come back and see the numbers hold.`);
+  else if (m.depthMed > R.bottomLimit + 20) add("bad", "Depth", `The elbow only reaches ${m.depthMed.toFixed(0)}° — ${Math.round(m.depthMed - R.bottomLimit)}° short of the ${R.bottomLimit}° this rule counts, and the body has only come down ${dropTxt}. Half reps build half muscle: lower until the chest is a fist off the floor. Can't hold a flat line that deep yet? Do incline push-ups on a bench and progress down weekly.`);
+  else if (m.depthMed > R.bottomLimit) add("ok", "Depth", `Bottom elbow ${m.depthMed.toFixed(0)}° — a few degrees shy of the ${R.bottomLimit}° the rule counts, which is why those reps are listed as not meeting it. One centimetre per week and the rep passes.`);
+  else add("good", "Depth", `Full depth: ${m.depthMed.toFixed(0)}° elbows, inside the ${R.bottomLimit}° rule, with the body coming down about ${med(m.geom.map(g => g.dropBody).filter(Number.isFinite)).toFixed(2)} body-lengths — that descent, not the joint angle, is what a test administrator watches.`);
+
+  /* the body line — signed, so the advice matches the fault */
+  const sag = m.sag && m.sag.sag > 0.5 ? m.sag : null, pike = m.pike && m.pike.pike > 0.5 ? m.pike : null;
+  if (sag && sag.sag > R.sagMax) add("bad", "Body line", `The hips drop ${sag.sag.toFixed(1)}° BELOW the shoulder→${m.lineName.split("–").pop()} line on the worst rep — over the ${R.sagMax}° this rule allows (that is what "banana back" measures). The lumbar spine is taking load the arms should. Fix: squeeze the glutes hard and brace before the descent, then shorten the set — 6 reps with the line locked beat 20 saggy ones, and regress to the knee position until the line holds.`);
+  else if (sag) add("warn", "Body line", `Hips ${sag.sag.toFixed(1)}° below the line on the worst rep — legal under ${R.sagMax}°, but a sag that grows rep to rep is the core fatiguing first. End the set when it appears, or split into three shorter sets.`);
+  if (pike && pike.pike > R.pikeMax) add("bad", "Body line", `This one pikes rather than sags: the hips sit ${pike.pike.toFixed(1)}° ABOVE the shoulder→${m.lineName.split("–").pop()} line, past the ${R.pikeMax}° allowance, which is the body routing the work away from the chest and onto the front of the shoulder. Press the hips forward into the line — the same cue as a hollow-body hold — and check the hands aren't too far ahead of the shoulders.`);
+  else if (pike) add("warn", "Body line", `Slight pike (${pike.pike.toFixed(1)}° above the line). Under the ${R.pikeMax}° limit, but it shortens the chest's range: think ribs down, hips in line with the shoulders.`);
+  if (!sag && !pike) add("good", "Body line", `Textbook line: worst rep only ${Math.abs(worstLineChord(m.geom)).toFixed(1)}° off the shoulder→${m.lineName.split("–").pop()} chord, well inside ${R.chordMax}° unsigned. Ear–shoulder–hip–support stayed one straight line — that rigidity is the whole point of the push-up.`);
+
+  /* smoothness: the two wobbles + the break angle's allowance, exactly as the method composes them */
+  const hb = med(m.geom.map(g => g.hipWobble)), sw = med(m.geom.map(g => g.shWobble));
+  const ex = med(m.geom.map(g => Math.max(0, g.brk - R.breakAllow)));
+  if (ex > 5) add("warn", "Smoothness", `The hip angle breaks ${ex.toFixed(0)}° past its ${R.breakAllow}° allowance at the bottom even though the chord offset stayed legal — the body hinges at the waist for a moment mid-rep. It costs smoothness, not the rep count. Move slower through the bottom: 2 s down, brief pause, drive up.`);
+  if (sw > 0.012) add("warn", "Smoothness", `Shoulder wobble ${(sw * 100).toFixed(1)}% of body length — the descent is jerky rather than controlled (this measure is the second difference of the shoulder's height, so it sees jitter, not depth). Own the lowering; the eccentric is where most of the strength signal comes from.`);
+  if (hb > 0.05) add("warn", "Smoothness", `Hip wobble ${(hb * 100).toFixed(1)}% of body length — the shoulder-to-hip offset moves around inside the rep, which is the brace coming and going. One breath down, one breath up, ribs and glutes set before the first rep.`);
+  if (ex <= 5 && sw <= 0.012 && hb <= 0.05) add("good", "Smoothness", `Quiet reps: hip wobble ${(hb * 100).toFixed(1)}% and shoulder wobble ${(sw * 100).toFixed(1)}% of body length, break angle inside its ${R.breakAllow}° allowance. Smooth is what a controlled push-up looks like on a graph.`);
+
+  if (!ARMs) {
+    const res = med(m.geom.map(g => g.topResidual).filter(Number.isFinite));
+    if (Number.isFinite(res) && res > 0.05)
+      add("ok", "Lockout", `The arm could not be read here, so the ${R.topGate}\u00b0 extension gate was not applied. What was measured is the shoulder's return to the top of the rep: it stops about ${(res * 100).toFixed(1)}% of a body length below the highest shoulder in the clip, which is an unfinished rep however the elbow reads. Push the floor away until the arms are straight and the shoulders round slightly forward.`);
+    else
+      add("good", "Lockout", `Shoulders return to the top of the rep on every rep (within ${Number.isFinite(res) ? (res * 100).toFixed(1) : "0"}% of a body length of the clip's highest point). The elbow gate itself was not applied — the arm was not readable in this clip.`);
+  }
+  else if (m.topMed < R.topGate) add("ok", "Lockout", `The elbow only reaches ${m.topMed.toFixed(0)}° at the top — under the ${R.topGate}° gate that places a rep's top, which is why reps are flagged for it. Push the floor away until the arms click straight and the shoulders round slightly forward: full lockout completes the serratus work.`);
+
+  if (!ARMs) add("info", "Symmetry", `Left/right symmetry is NOT MEASURED in this clip: it needs both arms, and floor work hides one behind the torso. The rating therefore scores five sub-scores instead of six, with symmetry's weight folded back into them — a measured side and an unguessed one would otherwise cancel each other into a flattering number. Film from a little further to the side and the arm becomes readable.`);
+  else if (m.symmetry > 15) add("warn", "Symmetry", `The two arms differed by ${m.symmetry.toFixed(0)}° at the bottom — one side is doing more work. Check which side drifts; add slow unilateral-weight (shift the chest toward one arm) push-ups, and re-test from the opposite camera side to rule out perspective error, since the measured side is the one the rule uses.`);
+  else add("good", "Symmetry", `Both arms worked evenly (${m.symmetry.toFixed(0)}° difference between the measured side and the other).`);
+
+  if (Number.isFinite(m.tempo) && m.tempo < 0.8) add("warn", "Tempo", `${m.tempo.toFixed(2)} s/rep is a bounce, not a rep. Own the descent: 2 s down, a centimetre pause at the bottom, explode up.`);
+  else if (Number.isFinite(m.tempo)) add("good", "Tempo", `Controlled ${m.tempo.toFixed(2)} s tempo — quality cadence.`);
+
+  add("info", "Hand & head position", `Hands sit ${(m.handOff * 100).toFixed(0)}% of body length from the shoulder line (only meaningful on a front-view clip; a side view cannot judge it). Rule of thumb: hands just outside shoulder width, fingers forward, thumbs near chest line. Head neutral — eyes on a spot about 30 cm ahead of the hands, chin tucked; don't drop the head toward the floor or crane the neck forward.`);
+  add("info", "Elbow path & what this camera cannot see", `Keep elbows at ~20–45° from the torso (arrow shape); flaring to a 'T' loads the shoulder capsule. The sagittal view measures depth and the body line, so elbow flare, hand rotation and pelvic tilt stay unmeasured — film a front clip to audit those.`);
+  if (knee) add("info", "Progression", `The knee variation is the right regression while the line holds: when 12–15 knee reps pass every rule with nothing to fix, move the same set to the toes — the count restarts, the standard does not.`);
   return F;
 }
 
-/* =========================================================
-   RENDERING
-========================================================= */
 function setProgress(p, txt) {
   $("progressWrap").classList.remove("hidden");
   $("progressBar").style.width = (p * 100).toFixed(1) + "%";
@@ -2303,6 +2660,146 @@ function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)),
   }
   return c;
 }
+/* ── the push-up figures ──────────────────────────────────────────────────────
+   This rating is a RULE with published numbers, so the graphs have to show those
+   numbers rather than an unscaled "you vs. ideal" wave: the elbow trace is drawn on
+   the ONE side the rule judged, against the bottom limit and the extension gate, and
+   the second figure draws the signed chord offset (Fig. 4(b)) rep by rep against its
+   signed limits, with the break angle and its allowance beside it. Nothing here is a
+   second opinion on the score — every line is a line the rule itself used. */
+function pushFigures(rep, kT) {
+  const gm = rep.geom, rule = rep.rule;
+  if (!gm || !Array.isArray(gm.elbowTrace) || !Array.isArray(gm.per) || !gm.per.length || !rule) {
+    curveDiag.reason = "push-up graphs: this report carries no single-side trace (drawn from both sides instead)";
+    return null;
+  }
+  const ids = gm.side === "left" ? [11, 13, 15] : [12, 14, 16];
+  const n = Math.min(samples.length, gm.elbowTrace.length);
+  const tArr = [], aArr = [];
+  for (let i = 0; i < n; i++) {
+    const p = samples[i]?.pts;
+    if (!p || !ids.every(k => (p[k]?.v ?? 0) > 0.3) || !Number.isFinite(gm.elbowTrace[i])) continue;
+    tArr.push(samples[i].t * kT); aArr.push(gm.elbowTrace[i]);
+  }
+  if (aArr.length < 8) {
+    curveDiag.reason = `push-up graphs: only ${aArr.length} frames had the measured side's arm clearly visible (need 8)`;
+    return null;
+  }
+  const you = tArr.map((t, i) => ({ x: t, y: aArr[i] }));
+  const x0 = tArr[0], x1 = tArr.at(-1);
+  const tGap = (() => {
+    const d = [];
+    for (let i = 1; i < tArr.length; i++) if (tArr[i] > tArr[i - 1]) d.push(tArr[i] - tArr[i - 1]);
+    return Math.max(0.05, (d.length ? medArr(d) : 0.05) * 2.5);
+  })();
+  const hline = (y, color, dash = [12, 9]) => ({ color, dash, pts: [{ x: x0, y }, { x: x1, y }] });
+  const per = gm.per.filter(g => Number.isFinite(g.t));
+  if (!per.length) { curveDiag.reason = "push-up graphs: no rep bottoms to plot"; return null; }
+
+  /* a LEGAL rep at her own tempo, placed at her own measured bottoms: the half-times
+     come from the analyzer (top→bottom, bottom→next top), so the dashed wave is not a
+     textbook 2 s cadence but the shape she could fill by reaching the rule's limits. */
+  const dn = [], up = [];
+  for (let k = 0; k < per.length; k++) {
+    if (Number.isFinite(per[k].topT)) {
+      const d = (per[k].t - per[k].topT) * kT;
+      if (d > 0.12 && d < 4) dn.push(d);
+    }
+    const nx = per[k + 1];
+    if (nx && Number.isFinite(nx.topT)) {
+      const u = (nx.topT - per[k].t) * kT;
+      if (u > 0.12 && u < 4) up.push(u);
+    }
+  }
+  let halfDown = dn.length ? medArr(dn) : NaN, halfUp = up.length ? medArr(up) : NaN;
+  if (!(halfDown > 0) || !(halfUp > 0)) {                     // no top events: use the rep period
+    const gaps = per.slice(1).map((g, i) => (g.t - per[i].t) * kT).filter(x => x > 0.3);
+    const h = gaps.length ? Math.max(0.25, medArr(gaps) / 2) : 0.6;
+    if (!(halfDown > 0)) halfDown = h;
+    if (!(halfUp > 0)) halfUp = h;
+  }
+  const bot = rule.bottomLimit, gate = rule.topGateUsed ?? rule.topGate;
+  /* A single-rep clip would otherwise show one dashed V; add the same wave one period
+     either side so the dashed reference reads as a repeating rep, not a lone notch. */
+  const period = halfDown + halfUp;
+  const centres = per.map(g => g.t * kT);
+  if (centres.length === 1) for (const k of [-1, 1]) centres.push(centres[0] + k * period);
+  const raw = [];
+  for (const tc of centres) {
+    for (const [f, y] of [[-halfDown, 180], [-halfDown / 2, (180 + bot) / 2], [0, bot],
+                          [halfUp / 2, (180 + bot) / 2], [halfUp, 180]]) {
+      const x = tc + f;
+      if (x >= x0 && x <= x1) raw.push({ x, y });
+    }
+  }
+  raw.sort((a, b) => a.x - b.x);
+  const ideal = [];
+  for (const p of raw) if (!ideal.length || p.x > ideal.at(-1).x + 1e-6) ideal.push(p);
+
+  const cElbow = chartCanvas({
+    title: `Elbow angle on the ${gm.side === "left" ? "left" : "right"} side \u2014 you vs. the rule`,
+    xLabel: "time (s)", yLabel: "elbow angle (\u00b0)",
+    yMin: 40, yMax: 200, yTicks: [60, 90, 120, 150, 180],
+    series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal },
+             hline(bot, "#d97706"), hline(gate, "#059669"),
+             { color: "#2563eb", pts: you, maxGap: tGap }],
+    legend: [{ label: `legal rep at your tempo (bottom ${bot}\u00b0)`, color: "#94a3b8" },
+             { label: `you \u00b7 ${gm.side} side`, color: "#2563eb" },
+             { label: `rule: bottom \u2264${bot}\u00b0`, color: "#d97706" },
+             { label: `rule: gate \u2265${gate}\u00b0`, color: "#059669" }]
+  });
+  const capElbow =
+    `Blue = the elbow angle on the ${gm.side} side, the ONE side this rating measures (the side whose landmarks carried more confidence: ` +
+    `${gm.sideConf?.left?.toFixed(2) ?? "?"} vs ${gm.sideConf?.right?.toFixed(2) ?? "?"}). The far side is hidden by the torso in a side-on clip, and ` +
+    `averaging a guessed arm into a real one would report an arm that does not exist. Amber dashed = the ${bot}\u00b0 bottom limit and green dashed = the ` +
+    `${gate}\u00b0 extension gate: those are the two lines the pass rule actually checks, so a rep whose wave turns above the amber line, or whose crest ` +
+    `never reaches the green one, is the rep the breakdown marks \u2717. Grey dashed = a legal rep at YOUR tempo (descent ${(halfDown * 1000).toFixed(0)} ms, ` +
+    `ascent ${(halfUp * 1000).toFixed(0)} ms, from the events the analysis placed), drawn only to show the shape a passing rep has between those two lines. ` +
+    `Gaps in the blue are frames where the arm was not clearly visible \u2014 they are left unconnected rather than guessed.` +
+    (gm.armReadable === false
+      ? ` NOTE ON THIS CLIP: the blue trace barely moves (${Number.isFinite(gm.armSpread) ? gm.armSpread.toFixed(0) : "?"}\u00b0 across the whole set), which means ` +
+        `the arm could not be read here rather than that it stayed straight. The two elbow rules were therefore NOT applied to these reps and the score came from ` +
+        `the body line, the wobbles and the tempo; the lines are drawn so you can see the depth the arm WOULD have needed.`
+      : "");
+
+  /* second figure: the body line, rep by rep, exactly as Fig. 4(b) defines it */
+  const chordPts = per.map((g, i) => ({ x: i + 1, y: g.chord }));
+  const brkPts = per.map((g, i) => ({ x: i + 1, y: g.brk }));
+  const vals = [...chordPts, ...brkPts].map(p => p.y);
+  const yLo = Math.min(-rule.pikeMax, ...vals) - 2;
+  const yHi = Math.max(rule.sagMax, rule.breakAllow, ...vals) + 2;
+  const cLine = chartCanvas({
+    title: "Body line at each rep \u2014 signed chord offset and break angle",
+    xLabel: "repetition, in order", yLabel: "degrees (signed: + sag / \u2212 pike)",
+    yMin: Math.floor(yLo), yMax: Math.ceil(yHi), zeroLine: 0,
+    xTicks: per.map((g, i) => i + 1), xFmt: v => String(Math.round(v)),
+    series: [{ color: "#2563eb", pts: chordPts, dots: true },
+             { color: "#64748b", dash: [4, 6], pts: brkPts, dots: true },
+             { color: "#d97706", pts: [{ x: 0.6, y: rule.sagMax }, { x: per.length + 0.4, y: rule.sagMax }] },
+             { color: "#d97706", pts: [{ x: 0.6, y: -rule.pikeMax }, { x: per.length + 0.4, y: -rule.pikeMax }] }],
+    legend: [{ label: "chord offset (signed)", color: "#2563eb" },
+             { label: "break angle at the hip", color: "#64748b" },
+             { label: `rule: \u00b1${rule.sagMax}\u00b0 / \u00b1${rule.pikeMax}\u00b0`, color: "#d97706" }]
+  });
+  const capLine =
+    `Blue = the CHORD OFFSET at each rep's bottom: the hip's vertical distance from the shoulder\u2192${gm.support || "support"} line, written as an angle ` +
+    `(atan of that distance over body length), signed so the two faults the method separates stay separate \u2014 positive is a SAG (hip below the line), ` +
+    `negative a PIKE (hip above it). A straight body reads zero on the dashed grey line. Amber = \u00b1${rule.sagMax}\u00b0 sag and \u00b1${rule.pikeMax}\u00b0 pike, ` +
+    `the signed limits that gate a rep, plus a ${rule.chordMax}\u00b0 unsigned ceiling; blue outside that pair is what put the \u2717 on that row of the breakdown. ` +
+    `Slate = the BREAK angle at the hip (a straight body also reads 0\u00b0 here), shown because the method scores it in smoothness with a ${rule.breakAllow}\u00b0 ` +
+    `allowance \u2014 note that it does NOT gate a rep, so a tall slate point with a small blue point is a legal rep that was merely untidy. Both measures are ` +
+    `ratios of the ${gm.scaleName || "shoulder-to-support distance"} in the frame, so neither depends on how far the camera stood.`;
+
+  if (!cElbow && !cLine) { curveDiag.reason = "push-up graphs: chart could not be drawn from this data"; return null; }
+  curveDiag.reason = `rendered (push-up: elbow trace on the ${gm.side} side vs the ${bot}\u00b0/${gate}\u00b0 rule lines` +
+    (cLine ? `, chord offset on ${per.length} reps vs \u00b1${rule.sagMax}\u00b0` : "") +
+    `, ${you.length} frames, ideal period ${(halfDown + halfUp).toFixed(2)} s)`;
+  const out = cElbow ? { url: cElbow.toDataURL("image/png"), cap: capElbow }
+                     : { url: cLine.toDataURL("image/png"), cap: capLine };
+  if (cElbow && cLine) { out.url2 = cLine.toDataURL("image/png"); out.cap2 = capLine; }
+  return out;
+}
+
 /* Why a movement curve was skipped, in plain words. Reading video as a force
    or angle signal fails honestly sometimes (too few frames, too much pose
    jitter), and a graph panel that vanishes with no explanation looks like a
@@ -2699,12 +3196,22 @@ function movementCurve(rep) {
           const ysAll = [...downP, ...floorP, ...airP].map(p => p.y).concat(Number.isFinite(plankY) ? [plankY] : []);
           let yLo = Math.min(0, ...ysAll), yHi = Math.max(0, ...ysAll);
           if (yHi - yLo < 20) { const midY = (yHi + yLo) / 2; yLo = midY - 10; yHi = midY + 10; }
+          /* Is the zero line really a STANDING line? It sits at the level the analyzer
+             calibrated from quiet, upright frames — and a clip that never stands up has no
+             such frames, so its zero is just the level the clip HOLDS. Calling that
+             "standing" would let a clip of floor work claim it had seen a stand-up. */
+          const standAbove = Number.isFinite(plankY) ? -plankY : NaN;
+          const quietN = Number.isFinite(g2.quietFrames) ? g2.quietFrames : 0;
+          const noStand = quietN < 10 || (Number.isFinite(standAbove) && standAbove <= 12);
+          const noAir = airP.length < 2;
           const nAll = downP.length + floorP.length + airP.length;
           if (nAll >= 12) {
             const tA2 = samples[0].t * kT, tB2 = samples[samples.length - 1].t * kT;
             cChain = chartCanvas({
-              title: "The whole burpee chain \u2014 hip height by phase",
-              xLabel: "clip time (s)", yLabel: "hip height vs. standing line (cm, estimated)",
+              title: noStand ? "The whole clip \u2014 hip height by phase" : "The whole burpee chain \u2014 hip height by phase",
+              xLabel: "clip time (s)",
+              yLabel: noStand ? "hip height vs. the level this clip holds (cm, estimated)"
+                              : "hip height vs. standing line (cm, estimated)",
               yMin: yLo - 4, yMax: yHi + 4,
               zeroLine: 0,
               series: [
@@ -2715,12 +3222,21 @@ function movementCurve(rep) {
               ],
               legend: [
                 ...(Number.isFinite(plankY) ? [{ label: "your plank level", color: "#b45309" }] : []),
-                { label: "feet down", color: "#2563eb" },
+                { label: noStand ? "feet down / held" : "feet down", color: "#2563eb" },
                 ...(floorP.length >= 2 ? [{ label: "on the floor", color: "#d97706" }] : []),
                 ...(airP.length >= 2 ? [{ label: "airborne", color: "#16a34a" }] : [])
               ]
             });
-            capChain = "Every frame in the clip, coloured by phase: blue is feet down (standing or recovering), amber is the FLOOR phase (the plank, and the push-up inside it), green is airborne (the jump). The dashed grey line at 0 is the hip height you HOLD standing between chains; the dashed brown line is your own MEDIAN plank level, the honest depth reference for one camera, which cannot promise centimetres without something of known size in shot. Read it chain by chain: the amber dips should all reach about the same level, because a bottom that climbs higher as the clip goes on is the push-up fading, not a shorter athlete. Every amber dip should be followed by a green spike: a dip with no spike after it is a burpee that stopped being a burpee. And the blue should come back up to the zero line between chains. The one jump this camera can measure to the centimetre is the graph above.";
+            /* Three honest sentences about THIS clip: what the colours are, what the zero
+               line actually is, and whether a jump is in the file at all. */
+            capChain =
+              "Every frame in the clip, coloured by phase: blue is feet down, amber is the FLOOR phase (the plank, and the push-up inside it), green is airborne. " +
+              (noStand
+                ? `There is no upright standing frame in this clip, so the dashed grey zero line is NOT a standing line — it is the hip level the tracker saw while the feet were down, and every height here is measured from that. A whole burpee (stand → floor → jump) is not visible in this file, so anything counted here is floor work, not a chain. What CAN be read off the graph is the flatness of the floor phase${Number.isFinite(plankY) ? `: the amber dips should all reach about the same level (the dashed brown line is their median), because a bottom that climbs as the clip goes on is the push-up fading, not a shorter athlete` : ""}. `
+                : "The dashed grey line at 0 is the hip height you HOLD standing between chains; the dashed brown line is your own MEDIAN plank level, the honest depth reference for one camera, which cannot promise centimetres without something of known size in shot. Read it chain by chain: the amber dips should all reach about the same level, because a bottom that climbs higher as the clip goes on is the push-up fading, not a shorter athlete. ") +
+              (noAir
+                ? "No frame here has both feet measurably off the floor, so there is no jump in this graph — which is a filming problem (feet cropping out of shot, or the camera travelling with the body), not a claim that you did not jump. The one jump a single camera can measure to the centimetre is the graph above."
+                : "Every amber dip should be followed by a green spike: a dip with no spike after it is a burpee that stopped being a burpee. And the blue should come back up to the zero line between chains. The one jump this camera can measure to the centimetre is the graph above.");
           }
         }
       }
@@ -2735,6 +3251,13 @@ function movementCurve(rep) {
        (Burpees used to land here and get an elbow-angle wave; they now draw their own
        two figures above — the jump they finish with, and the whole chain.) */
     const isPush = mode.startsWith("push");
+    if (isPush) {
+      /* A push-up report carries the trace the RULE was judged on, so its graphs are the
+         rule with the athlete's trace on top of it. If that trace is missing (a run saved
+         before this rating existed), fall through to the plain two-side angle wave. */
+      const fig = pushFigures(rep, kT);
+      if (fig) return fig;
+    }
     if (isPush || mode.startsWith("squat") || mode.startsWith("bodyweight")) {
       const ch = isPush ? [[11, 13, 15], [12, 14, 16]] : [[23, 25, 27], [24, 26, 28]];
       const tArr = [], aArr = [];
@@ -2862,8 +3385,12 @@ function renderReport(rep) {
   $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
   $("scoreSummary").textContent = `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
 
+  /* A sub-score can be null — "not measured" is a result, and it is shown as one rather
+     than as a zero-length bar that reads like a catastrophic score. */
   $("subscores").innerHTML = Object.entries(rep.subs).map(([k, v]) =>
-    `<div class="sub"><span>${k}</span><div class="bar"><div class="fill ${v>=80?'g':v>=60?'y':'r'}" style="width:${v}%"></div></div><b>${v}</b></div>`).join("");
+    v == null
+      ? `<div class="sub"><span>${k}</span><div class="bar"><div class="fill" style="width:0"></div></div><b title="not measurable in this clip — its weight was folded into the other sub-scores">n/a</b></div>`
+      : `<div class="sub"><span>${k}</span><div class="bar"><div class="fill ${v>=80?'g':v>=60?'y':'r'}" style="width:${v}%"></div></div><b>${v}</b></div>`).join("");
 
   $("perspective").innerHTML = rep.perspective.map(r =>
     `<p class="persp ${r.tier}">${r.txt}</p>`).join("");
@@ -3315,7 +3842,7 @@ $("exportBtn").onclick = () => {
     samplesInfo ? `Sampling: ${samplesInfo.frames} poses @ ~${samplesInfo.effective} fps (source ${samplesInfo.source || "unknown"} fps)` +
       (samplesInfo.trim ? ` · window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s dead time cut, ${samplesInfo.trim.how})` : "") : "",
     `Score: ${r.score}/100`, "",
-    "SUB-SCORES", ...Object.entries(r.subs).map(([k, v]) => `  ${k}: ${v}`), "",
+    "SUB-SCORES", ...Object.entries(r.subs).map(([k, v]) => `  ${k}: ${v == null ? "not measured here (weight folded into the rest)" : v}`), "",
     "METRICS", ...r.metrics.map(([k, v, n]) => `  ${k}: ${v} ${n ? "(" + n + ")" : ""}`), "",
     "PERSPECTIVE", ...r.perspective.map(p => "  • " + p.txt), "",
     "COACHING FEEDBACK", ...r.feedback.map(f => `  [${f.level.toUpperCase()}] ${f.area}: ${f.tip}`)
@@ -3565,19 +4092,26 @@ $("pdfBtn").onclick = async () => {
       y += 2;
     }
 
-    /* repetition breakdown — every rep listed, rejected ones name their rule */
+    /* repetition breakdown — every rep listed, rejected ones name their rule.
+       The evidence is a variable number of measures now (a push-up row carries five), so
+       nothing may be placed at a fixed column: the cells wrap under themselves and the
+       verdict gets its own line, or a long "why" would run off the page edge. */
     if (Array.isArray(r.reps) && r.reps.length) {
       section("Repetition breakdown");
       doc.setFontSize(8.4);
       for (const [k, x] of r.reps.entries()) {
-        need(6);
+        const cellL = wrap(pdfSafe((x.cells || []).join("  \u00b7  ")), W - 2 * M - 46);
+        const vL = wrap(pdfSafe(x.compliant ? "form rules met" : "REJECTED \u2014 " + (x.why || "rule not met")), W - 2 * M - 46);
+        const rows = Math.max(cellL.length, 1) + vL.length;
+        need(3.4 + rows * 3.5 + 3);
         doc.setFont("helvetica", "bold"); setText(ink);
         doc.text(pdfSafe(`Rep ${k + 1} @ ${(+x.t).toFixed(2)} s${x.scored ? " (scored)" : ""}`), M, y + 3.4);
         doc.setFont("helvetica", "normal"); setText([100, 116, 139]);
-        doc.text(pdfSafe(x.cells.join("  ·  ")), M + 46, y + 3.4);
+        doc.text(cellL, M + 46, y + 3.4);
+        y += Math.max(cellL.length, 1) * 3.5;
         doc.setFont("helvetica", "bold"); setText(x.compliant ? [22, 163, 74] : [220, 38, 38]);
-        doc.text(pdfSafe(x.compliant ? "COMPLIANT" : "REJECTED: " + x.why), M + 118, y + 3.4);
-        y += 6;
+        doc.text(vL, M + 46, y + 3.4);
+        y += vL.length * 3.5 + 2.4;
       }
       y += 3;
     }
@@ -3586,10 +4120,14 @@ $("pdfBtn").onclick = async () => {
     section("Perspective — where this puts you");
     doc.setFontSize(8.8); setText(body);
     for (const p of r.perspective) {
+      /* the pass criterion is not commentary: it gets a bold face and its own rule colour */
+      const isRule = p.tier === "rule";
+      doc.setFont("helvetica", isRule ? "bold" : "normal");
       const L = wrap(p.txt, W - 2 * M - 5);
       const ph = L.length * 3.8 + 2.6;
       need(ph);
-      setFill([30, 41, 59]); doc.rect(M, y - 0.6, 1.4, ph, "F");
+      setFill(isRule ? [217, 119, 6] : [30, 41, 59]); doc.rect(M, y - 0.6, 1.4, ph, "F");
+      setText(isRule ? [15, 23, 42] : body);
       doc.text(L, M + 4, y + 2.8);
       y += ph + 1.4;
     }
@@ -3798,6 +4336,7 @@ window.JumpLab = {
   version: APP_VERSION,
   movementCurve, hipForceTrace, hipKinematics, chartCanvas, bodyScale, curveDiag,
   get samples() { return samples; },
+  get samplesInfo() { return samplesInfo; },
   get lastCfg() { return lastCfg; },
   get report() { return lastReport; },
 };

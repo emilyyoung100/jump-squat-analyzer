@@ -36,19 +36,28 @@ const LM = {
   L_HEE: 29, R_HEE: 30, L_FOO: 31, R_FOO: 32
 };
 const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB)\b/;
-const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function bodyScale(samples, heightCm)",
-             "function ramp(x, pts)", "function analyzePushUp(samples, cfg)",
-             "function pushFeedback(m)", "function pushPerspective(reps, depth, cfg, variant)"];
+const oneLiner = re => { const m = src.match(re); if (!m) throw new Error("not found: " + re); return m[0]; };
+const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function perFrame(samples, fn)",
+             "function bodyScale(samples, heightCm)",
+             "function ramp(x, pts)", "function findShoulderBottoms", "function dipProminences", "function roughBottoms",
+             "function worstSide(geom)", "function worstLineChord(geom)",
+             "function analyzePushUp(samples, cfg)",
+             "function pushFeedback(m)", "function pushPerspective(reps, depth, cfg, variant,"];
 const body = [
   ...src.split(/\r?\n/).filter(l => CONSTANTS.test(l)),
+  oneLiner(/^const PUSH_RULE = .*$/m),
+  oneLiner(/^const PUSH_RULE_INCLINE = .*$/m),
   ...FNS.map(grab),
   "return { analyzePushUp };"
 ].join("\n");
-const { analyzePushUp } = new Function("LM", "trimMetrics", "showIn", "showCm", "clamp01", "cmToIn", "showLb",
-  "samplesInfo", "MODEL_NAME", "srcVideo", '"use strict";' + body)
+/* a factory, because some checks need to tell the analyzer what the sampling pass
+   actually reached (see the truncated-pass spec at the end of this file) */
+const buildRig = (si = null, extra = {}) => new Function("LM", "trimMetrics", "showIn", "showCm", "clamp01",
+  "cmToIn", "showLb", "samplesInfo", "MODEL_NAME", "srcVideo", '"use strict";' + body)
   (LM, () => [], cm => (cm / 2.54).toFixed(1) + " in", cm => cm.toFixed(1) + " cm",
-   x => Math.max(0, Math.min(1, x)), cm => cm / 2.54, kg => (kg * 2.205).toFixed(0) + " lb", null, "test-model",
-   { videoWidth: 640, videoHeight: 480 });
+   x => Math.max(0, Math.min(1, x)), cm => cm / 2.54, kg => (kg * 2.205).toFixed(0) + " lb", si, "test-model",
+   { videoWidth: extra.videoWidth || 640, videoHeight: extra.videoHeight || 480 });
+const { analyzePushUp } = buildRig();
 
 const CFG = o => Object.assign({ heightCm: 168, bodyweightKg: 62, view: "side", variant: "auto",
                                  level: "recreational", timeScale: 1 }, o);
@@ -66,19 +75,32 @@ function check(name, cond, got) {
    inject a known, measurable fault. */
 const P = (x, y) => ({ x, y, v: 1 });
 const FLOOR = 278, HAND = { x: 60, y: 278 }, TOE = { x: 190, y: 278 };
-const SHO_TOP = { x: 62, y: 218 }, ELB_TOP = { x: 61, y: 248 };
-const SHO_BOT = { x: 75, y: 238.4 }, ELB_BOT = { x: 87.3, y: 265.7 };
-const SHO_SHALLOW = { x: 78, y: 229.3 }, ELB_SHALLOW = { x: 83, y: 258.8 };
+/* arm segments are 34 px each, so the elbow angle is exact by construction: ~180° at the
+   top, 90° at the bottom, 120° for the shallow rep. */
+const SHO_TOP = { x: 62, y: 210 }, ELB_TOP = { x: 62, y: 244 };
+const SHO_BOT = { x: 86.5, y: 238 }, ELB_BOT = { x: 93.4, y: 271.3 };
+const SHO_SHALLOW = { x: 74.7, y: 221 }, ELB_SHALLOW = { x: 83.9, y: 253.8 };
 const lerp = (a, b, u) => ({ x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u });
 
-function pushPose(u, { sagPx = 0, pikePx = 0, shallow = false, noLockout = false } = {}) {
+function pushPose(u, { sagPx = 0, pikePx = 0, shallow = false, noLockout = false, jitter = false, rigidArm = false, t = 0 } = {}) {
   const p = Array.from({ length: 33 }, () => P(0, 0));
   let sho = lerp(SHO_TOP, shallow ? SHO_SHALLOW : SHO_BOT, u);
   let elb = lerp(ELB_TOP, shallow ? ELB_SHALLOW : ELB_BOT, u);
-  if (noLockout && u < 0.5) {                       // never reaches the extension gate at the top
-    sho = { x: sho.x + 6, y: sho.y + 16 };
-    elb = { x: elb.x + 12, y: elb.y + 2 };
+  if (noLockout && u < 0.5) {                       // the arm never clears the extension gate at the top
+    sho = { x: sho.x, y: sho.y + 4 };
+    elb = { x: elb.x + 12, y: elb.y + 8 };
   }
+  /* jitter = a jerky descent and a hip that wanders: the two wobble measures of the
+     method (shoulder jerk, hip offset scatter) exist to see exactly this */
+  if (jitter) {
+    sho = { x: sho.x, y: sho.y + (Math.sin(t * 137) + Math.sin(t * 61)) * 1.6 };
+    elb = { x: elb.x, y: elb.y + Math.sin(t * 97) * 1.4 };
+  }
+  const jitH = jitter ? Math.sin(t * 29) * 5.5 : 0;
+  /* rigidArm = the arm the tracker cannot resolve folding: the elbow is put ON the straight
+     shoulder→hand line, so the angle reads ~180° at the bottom exactly as it does at the
+     top, while the BODY travels through a real push-up. */
+  if (rigidArm) elb = lerp(sho, HAND, 0.5);
   const onLine = f => ({ x: sho.x + (TOE.x - sho.x) * f, y: sho.y + (TOE.y - sho.y) * f });
   const hip = onLine(0.45), kne = onLine(0.72);
   const drop = (sagPx - pikePx) * u;                // the fault grows as she descends
@@ -87,7 +109,7 @@ function pushPose(u, { sagPx = 0, pikePx = 0, shallow = false, noLockout = false
   for (const [dx, s] of [[0, "L"], [4, "R"]]) {
     const put = (k, q) => { p[LM[s + "_" + k]] = P(q.x + dx, q.y); };
     put("SHO", sho); put("ELB", elb); put("WRI", HAND);
-    put("HIP", { x: hip.x, y: hip.y + drop }); put("KNE", kne); put("ANK", TOE);
+    put("HIP", { x: hip.x, y: hip.y + drop + jitH }); put("KNE", kne); put("ANK", TOE);
     put("HEE", { x: TOE.x + 6, y: FLOOR + 4 }); put("FOO", { x: TOE.x - 8, y: FLOOR + 2 });
   }
   return p;
@@ -96,11 +118,13 @@ function pushClip(n, opts = {}) {
   const down = 0.5, hold = 0.15, up = 0.4, top = 0.45, cyc = down + hold + up + top;
   const ss = u => u * u * (3 - 2 * u);
   const out = [];
-  for (let t = 0; t < n * cyc + 0.8; t += 1 / 30) {
+  /* stop just after the last rep's top: running on would start another descent and the
+     clip would honestly contain one more rep than the test asked for */
+  for (let t = 0; t < n * cyc - 0.1; t += 1 / 30) {
     const x = t % cyc;
     const u = x < down ? ss(x / down) : x < down + hold ? 1
       : x < down + hold + up ? 1 - ss((x - down - hold) / up) : 0;
-    out.push({ t, pts: pushPose(u, opts) });
+    out.push({ t, pts: pushPose(u, { ...opts, t }) });
   }
   return out;
 }
@@ -159,9 +183,9 @@ check("big sag: rejected, naming the rule and its number",
   bigSag.geom.per.every(r => !r.compliant && /sag/i.test(r.why) && /14/.test(r.why)),
   JSON.stringify(bigSag.geom.per.map(r => r.why)));
 
-const pike = analyzePushUp(pushClip(4, { pikePx: 30 }), CFG({}));
+const pike = analyzePushUp(pushClip(4, { pikePx: 45 }), CFG({}));
 check("pike: measured NEGATIVE — the sign that separates it from a sag",
-  pike.geom.per.every(r => r.chord < 5 && r.pike > 5 && r.sag === 0), JSON.stringify(pike.geom.per.map(r => [r.chord, r.sag, r.pike])));
+  pike.geom.per.every(r => r.chord < -14 && r.pike > 14 && r.sag === 0), JSON.stringify(pike.geom.per.map(r => [r.chord, r.sag, r.pike])));
 check("pike: rejected as a PIKE, not as a sag",
   pike.geom.per.every(r => !r.compliant && /pike/i.test(r.why) && !/sag/i.test(r.why)),
   JSON.stringify(pike.geom.per.map(r => r.why)));
@@ -182,18 +206,21 @@ check("no lockout: the extension gate fails it and says 145°",
 
 /* ── scale freedom: the paper's central claim about push-up measures ── */
 {
+  /* the SAG clip, rescaled: the whole point is that the angle the rule judges does not
+     move when the camera moves. (Comparing a clean set against a fault set would compare
+     the fault, not the scale.) */
   const near = analyzePushUp(rescale(pushClip(4, { sagPx: 25 }), 1.7), CFG({}));
   const far = analyzePushUp(rescale(pushClip(4, { sagPx: 25 }), 0.55), CFG({}));
   const med_ = a => { const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
-  const cA = med_(clean.geom.per.map(r => r.chord)), cB = med_(near.geom.per.map(r => r.chord)), cC = med_(far.geom.per.map(r => r.chord));
+  const cA = med_(sag.geom.per.map(r => r.chord)), cB = med_(near.geom.per.map(r => r.chord)), cC = med_(far.geom.per.map(r => r.chord));
   check("scale freedom: the chord offset is the same angle at 1.7x and 0.55x zoom",
     Math.abs(cA - cB) < 0.6 && Math.abs(cA - cC) < 0.6, JSON.stringify([cA, cB, cC].map(v => +v.toFixed(2))));
   check("scale freedom: so is the score",
-    Math.abs(clean.score - near.score) <= 2 && Math.abs(clean.score - far.score) <= 2,
-    JSON.stringify([clean.score, near.score, far.score]));
+    Math.abs(sag.score - near.score) <= 2 && Math.abs(sag.score - far.score) <= 2,
+    JSON.stringify([sag.score, near.score, far.score]));
   const tall = analyzePushUp(pushClip(4, { sagPx: 25 }), CFG({ heightCm: 190 }));
   check("scale freedom: and it does not depend on the stature typed in either",
-    Math.abs(tall.score - sag.score) <= 2 && Math.abs(med_(tall.geom.per.map(r => r.chord)) - med_(sag.geom.per.map(r => r.chord))) < 0.3,
+    Math.abs(tall.score - sag.score) <= 2 && Math.abs(med_(tall.geom.per.map(r => r.chord)) - cA) < 0.3,
     JSON.stringify([tall.score, sag.score]));
 }
 
@@ -221,8 +248,96 @@ check("no lockout: the extension gate fails it and says 145°",
     (sag.feedback || []).some(f => /sag/i.test(f.tip) && /°/.test(f.tip)),
     JSON.stringify((sag.feedback || []).map(f => f.area)));
   check("graph data: the trace the rule was judged on ships with the report",
-    Array.isArray(sag.geom.elbowTrace) && sag.geom.elbowTrace.length === pushClip(1).length * 0 + sag.geom.shTrace.length,
+    Array.isArray(sag.geom.elbowTrace) && sag.geom.elbowTrace.length === sag.geom.shTrace.length &&
+    sag.geom.elbowTrace.length > 100,
     JSON.stringify([sag.geom.elbowTrace?.length, sag.geom.shTrace?.length]));
+  check("graph data: the rep bottoms and tops the graph marks are timed in order",
+    sag.geom.bottoms.length === 4 && sag.geom.bottoms.every((b, i) => i === 0 || b > sag.geom.bottoms[i - 1]) &&
+    sag.geom.tops.every((tp, i) => tp !== null && (i === 0 || tp < sag.geom.bottoms[i])),
+    JSON.stringify([sag.geom.bottoms, sag.geom.tops]));
+  /* ── the unreadable arm: a floor clip that hides the fold ─────────────────────
+   Floor work hides one arm behind the torso and snaps the wrist onto the head, so the
+   elbow angle can read flat all the way through a real set. The rating must then NOT
+   reject reps on the two arm rules (it never saw an arm), must fall back to the body's
+   own descent, and must leave symmetry unscored instead of inventing it. */
+{
+  const rigid = analyzePushUp(pushClip(4, { rigidArm: true }), CFG({}));
+  const rp = rigid.geom.per;
+  check("rigid arm: the fold really is unreadable in this fixture",
+    rigid.geom.armReadable === false, JSON.stringify([rigid.geom.armReadable, rigid.geom.armSpread]));
+  check("rigid arm: the reps are still counted from the shoulder's travel",
+    rp.length === 4, rp.length);
+  check("rigid arm: no rep is rejected on an arm rule it could not be judged by",
+    rp.every(r => r.compliant && !/elbow|lockout/i.test(r.why)), JSON.stringify(rp.map(r => r.why)));
+  check("rigid arm: depth is scored on the descent, and it is a real number",
+    rp.every(r => Number.isFinite(r.dropBody) && r.dropBody > 0.1), JSON.stringify(rp.map(r => r.dropBody)));
+  check("rigid arm: symmetry is left unscored rather than guessed",
+    rigid.subs["Left/right symmetry"] === null, JSON.stringify(rigid.subs));
+  check("rigid arm: the score still stands with five sub-scores",
+    Number.isFinite(rigid.score) && rigid.score > 0 && rigid.score <= 100, rigid.score);
+  check("rigid arm: the rule row says which two rules were not applied",
+    (rigid.perspective || []).some(r => r.tier === "rule" && /could NOT be checked/.test(r.txt)),
+    JSON.stringify((rigid.perspective || []).map(r => r.txt.slice(0, 60))));
+  check("rigid arm: the elbow metric rows say NOT APPLIED instead of quoting a guess",
+    rigid.metrics.some(m => /Elbow angle @ bottom/.test(m[0]) && /NOT APPLIED/.test(String(m[2]))) &&
+    rigid.metrics.some(m => /Elbow angle @ top/.test(m[0]) && /NOT APPLIED/.test(String(m[2]))),
+    JSON.stringify(rigid.metrics.filter(m => /Elbow angle/.test(m[0]))));
+  check("rigid arm: symmetry's own row is n/a, not a fabricated angle",
+    rigid.metrics.some(m => /asymmetry/i.test(m[0]) && m[1] === "n/a"),
+    JSON.stringify(rigid.metrics.filter(m => /asymmetry/i.test(m[0]))));
+  check("rigid arm: the breakdown rows drop arm numbers and show the descent",
+    rigid.reps.every(r => r.cells.some(c => /drop .* body-len/.test(c)) &&
+                           !r.cells.some(c => /^elbow /.test(c))),
+    JSON.stringify(rigid.reps.map(r => r.cells)));
+  check("rigid arm: the advice stops quoting elbow degrees",
+    rigid.feedback.some(f => f.area === "Depth" && /body-lengths|BODY descends|body descends/i.test(f.tip)) &&
+    !rigid.feedback.some(f => /\d+° elbows|Bottom elbow/.test(f.tip)),
+    JSON.stringify(rigid.feedback.map(f => f.tip.slice(0, 50))));
+}
+
+check("measures: the shoulder really came down about a fifth of a body length",
+    per.every(r => r.dropBody > 0.14 && r.dropBody < 0.28), JSON.stringify(per.map(r => +r.dropBody.toFixed(3))));
+}
+
+/* ── the pass that never reached the reps ───────────────────────────────────
+   On a slow machine (or at 120 fps on a long clip) the landmarking hits its own time
+   limit a couple of seconds in. The frames it did land can look exactly like a body that
+   will not descend — and the old report told the athlete their FILM was bad, when the
+   truth was that the analysis had not looked at the film yet. Two things follow: the
+   coverage has to be measurable, and the message has to name the real cause. */
+{
+  /* passCoverage(): what did the pose pass actually reach? */
+  const covRig = si => new Function("samplesInfo", '"use strict";\n' + grab("function passCoverage") + "\nreturn passCoverage;")(si);
+  const cov = si => covRig(si)();
+  const full = { scanned: 400, frames: 400, passFrom: 0, passTo: 30, passTarget: 30, budgetHit: false };
+  const cut  = { scanned: 34, frames: 34, passFrom: 0.1, passTo: 1.6, passTarget: 44, budgetHit: true };
+
+  check("coverage: a pass that reached the end of the clip reports nothing wrong",
+    cov(full) === null, cov(full));
+  check("coverage: a pass stopped by its time limit is reported with its numbers",
+    cov(cut) && Math.abs(cov(cut).reached - 1.5) < 0.05 && cov(cut).target === 44 && cov(cut).hardStop === true,
+    cov(cut));
+  check("coverage: reaching the end is fine even when auto-trim later cut the clip down",
+    cov({ ...full, trim: { from: 4, to: 9, trimmed: 25, how: "test", rate: 12 } }) === null,
+    cov({ ...full, trim: { from: 4, to: 9, trimmed: 25, how: "test", rate: 12 } }));
+
+  /* A body that is simply not moving: what the truncated Elisha/Nessie/Ethan clips looked like. */
+  const still = Array.from({ length: 60 }, (_, i) => ({ t: i / 30, pts: pushPose(0, {}) }));
+  const threw = fn => { try { fn(); return ""; } catch (e) { return String(typeof e === "string" ? e : e.message); } };
+
+  const msgCut = threw(() => buildRig(cut).analyzePushUp(still, CFG({})));
+  const msgFull = threw(() => buildRig(full).analyzePushUp(still, CFG({})));
+
+  check("truncated pass: it says how much of the clip was actually landmarked",
+    /only landmarked 1\.5 s of a 44\.0 s clip/.test(msgCut), msgCut.slice(0, 140));
+  check("truncated pass: it names the time limit and the fix that applies (the sample rate)",
+    /time limit/.test(msgCut) && /[Ll]ower the Sample rate/.test(msgCut), msgCut.slice(120, 330));
+  check("truncated pass: it does NOT blame the recording for what was a cut short",
+    !/the file is the problem, not the athlete/.test(msgCut) && /not necessarily a bad recording/.test(msgCut),
+    msgCut.slice(-260));
+  check("full pass, still body: the recording really is the suspect, and it says so",
+    /skeleton the tracker could not follow/.test(msgFull) && /the file is the problem, not the athlete/.test(msgFull) &&
+      !/only landmarked/.test(msgFull), msgFull.slice(0, 130));
 }
 
 console.log(failed ? `\n${failed} push-up check(s) FAILED` : "\nall push-up checks passed");

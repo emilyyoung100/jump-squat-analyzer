@@ -125,10 +125,24 @@ for (let t = 0; t <= 8; t += 1 / 12) {
 }
 console.log("8 up on the toes  ->", win(toes, "jump", 8), "(want null — feet never left the floor)");
 
+/* 9 — the same push-up set with the arms unreadable (wrist/elbow visibility zero, which is
+       what floor work does to a hand landmark): no arm fold exists, so the window has to
+       come from the shoulder's own travel — the signal the rating itself places reps on. */
+const pushBlind = [];
+for (let t = 0; t <= 12; t += 1 / 12) {
+  let dip = 0;
+  for (const c of [5.0, 6.2, 7.4]) if (Math.abs(t - c) < 0.35) dip = 22 * Math.cos((t - c) / 0.7 * Math.PI / 2) ** 2;
+  const f = S(t, { hipY: HIP + dip, ankleY: ANK + dip, elbow: 178 });
+  for (const k of [LM.L_ELB, LM.R_ELB, LM.L_WRI, LM.R_WRI]) f.pts[k] = { ...f.pts[k], v: 0 };
+  pushBlind.push(f);
+}
+console.log("9 blind wrists    ->", win(pushBlind, "pushup", 12), "| no arm fold readable at all");
+
 /* ---- assertions: exit non-zero if any case regresses ---- */
 const res = {
   jump: findWindow(jump, "jump", 10),
   push: findWindow(push, "pushup", 12),
+  blind: findWindow(pushBlind, "pushup", 12),
   still: findWindow(still, "jump", 8),
   full: findWindow(full, "jump", 2.2),
   hop: findWindow(hop, "jump", 8),
@@ -139,6 +153,7 @@ const checks = [
   ["jump window covers the airborne phase", !!res.jump && res.jump.from <= 4.0 && res.jump.to >= 4.6],
   ["jump window cuts the walk-in",          !!res.jump && res.jump.from > 1.5],
   ["push-up window covers all three reps",  !!res.push && res.push.from <= 5.0 && res.push.to >= 7.4],
+  ["push-up window survives unreadable hands", !!res.blind && res.blind.from <= 5.0 && res.blind.to >= 7.4],
   ["a static clip is never trimmed",        res.still === null],
   ["a clip that is all rep is not trimmed", res.full === null],
   ["a 12 cm hop does not count as flight",  res.hop === null],
