@@ -2641,6 +2641,7 @@ function renderReport(rep) {
         `<figure style="margin:0 0 14px"><img src="${url}" alt="movement curve ${tag}" style="width:100%;height:auto;border:1px solid #e2e8f0;border-radius:10px">` +
         `${cap ? `<figcaption style="font-size:12.5px;color:#475569;line-height:1.5;margin-top:6px">${cap}</figcaption>` : ""}</figure>`;
       $("curveWrap").innerHTML = fig(cu.url, cu.cap, "1") + (cu.url2 ? fig(cu.url2, cu.cap2, "2") : "");
+      $("curveCap").textContent = "Both curves are reconstructed from joint positions in your video, not from a force plate or a goniometer — the SHAPE is the message; treat the exact numbers as estimates.";
     } else {
       cp.classList.add("hidden");
       $("curveWrap").innerHTML = "";
