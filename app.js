@@ -2187,10 +2187,16 @@ function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)),
   }
   return c;
 }
+/* Why a movement curve was skipped, in plain words. Reading video as a force
+   or angle signal fails honestly sometimes (too few frames, too much pose
+   jitter), and a graph panel that vanishes with no explanation looks like a
+   bug — so the reason is kept here and surfaced via window.JumpLab.curveDiag. */
+const curveDiag = { reason: "" };
 /* smoothed hip-midpoint vertical acceleration in g-space (jump force curve) */
 function hipForceTrace(kT) {
+  if (!samples.length || !lastCfg) { curveDiag.reason = "force: no samples/config yet"; return null; }
   const G = 9.81, ppm = bodyScale(samples, lastCfg.heightCm);
-  if (!Number.isFinite(ppm) || ppm <= 0) return null;
+  if (!Number.isFinite(ppm) || ppm <= 0) { curveDiag.reason = `force: no usable body scale (ppm=${ppm})`; return null; }
   const n = samples.length, t = samples.map(s => s.t), y = new Array(n);
   for (let i = 0; i < n; i++) {
     const p = samples[i].pts;
@@ -2214,12 +2220,15 @@ function hipForceTrace(kT) {
     a[i] = 2 * ((ys[i + 1] - ys[i]) / d1 - (ys[i] - ys[i - 1]) / d0) / (d0 + d1);
   }
   const aAbs = a.filter(Number.isFinite).map(Math.abs);
-  if (aAbs.length < 30 || medArr(aAbs) > 60) return null;   // pose jitter, not force
+  const medA = medArr(aAbs);
+  if (aAbs.length < 30) { curveDiag.reason = `force: only ${aAbs.length} measurable frames of hip motion (need 30)`; return null; }
+  if (medA > 60) { curveDiag.reason = `force: hip acceleration median ${medA.toFixed(0)} m/s2 is pose jitter, not jumping (need <60)`; return null; }
+  curveDiag.force = { frames: aAbs.length, medAbsA: +medA.toFixed(1), p90AbsA: +aAbs.sort((x, z) => x - z)[Math.floor(aAbs.length * 0.9)].toFixed(1) };
   return { t, a };
 }
 function movementCurve(rep) {
   try {
-    if (!samples.length || !lastCfg) return null;
+    if (!samples.length || !lastCfg) { curveDiag.reason = "no samples/config yet"; return null; }
     const mode = (rep.mode || "").toLowerCase();
     const reps = (rep.reps || []).filter(r => Number.isFinite(+r.t));
     const kT = lastCfg.timeScale || 1;
@@ -2230,17 +2239,22 @@ function movementCurve(rep) {
       if (!ft) return null;
       const tos = reps.slice(0, 4).map(r => +r.t);
       if (!tos.length && Number.isFinite(rep.ev?.takeoffT)) tos.push(rep.ev.takeoffT);
-      if (!tos.length) return null;
+      if (!tos.length) { curveDiag.reason = "force: no takeoff time to align the curve to"; return null; }
       const t0 = tos[0];
       const you = [];
+      let inWindow = 0;
       for (const [i, t] of ft.t.entries()) {
         const ms = (t - t0) * 1000 * kT;
         if (ms < -650 || ms > 650 || !Number.isFinite(ft.a[i])) continue;
+        inWindow++;
         const f = (ft.a[i] + 9.81) / 9.81 * 100;
         if (f < -60 || f > 900) continue;
         you.push({ x: ms, y: f });
       }
-      if (you.length < 12) return null;
+      if (you.length < 12) {
+        curveDiag.reason = `force: only ${you.length} of ${inWindow} frames near takeoff stayed inside plausible force range (-60%…900% BW) — too noisy to plot honestly`;
+        return null;
+      }
       /* ideal CMJ force template, %BW vs ms-to-takeoff: stance → unload dip →
          countermovement → propulsive peak → flight zero → landing impact → settle */
       const ideal = [[-600, 100], [-450, 55], [-300, 35], [-150, 120], [-60, 240], [-5, 130], [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
@@ -2268,7 +2282,7 @@ function movementCurve(rep) {
           .filter(Number.isFinite);
         if (vals.length) { tArr.push(s.t * kT); aArr.push(vals.reduce((x, y) => x + y, 0) / vals.length); }
       }
-      if (aArr.length < 8) return null;
+      if (aArr.length < 8) { curveDiag.reason = `${isPush ? "elbow" : "knee"} angle: only ${aArr.length} frames had the joint clearly visible (need 8)`; return null; }
       const you = tArr.map((t, i) => ({ x: t, y: aArr[i] }));
       const bot = isPush ? 90 : 100, top = 180;
       /* ideal template anchored on the scored (or first) rep: smooth down-up at YOUR tempo */
@@ -2287,7 +2301,7 @@ function movementCurve(rep) {
           if (x >= tArr[0] && x <= tArr[tArr.length - 1]) ideal.push({ x, y });
         }
       }
-      if (ideal.length < 4) return null;
+      if (ideal.length < 4) { curveDiag.reason = `ideal template fell outside the clip window (rep spacing ${(2 * half).toFixed(2)} s)`; return null; }
       const c = chartCanvas({
         title: isPush ? "Elbow angle across the reps \u2014 you vs. ideal" : "Knee angle across the reps \u2014 you vs. ideal",
         xLabel: "time (s)", yLabel: isPush ? "elbow angle (\u00b0)" : "knee angle (\u00b0)",
@@ -2300,7 +2314,10 @@ function movementCurve(rep) {
           ? "Grey dashed = the ideal push-up wave at YOUR tempo: full lockout at the top (180\u00b0), controlled down to 90\u00b0 elbow, a crisp pause-free reversal, full lockout again. Blue = your measured elbow angle each frame. Where your waves turn BEFORE reaching the dashed bottom, that rep came up short; flat tops mean the elbows never locked out."
           : "Grey dashed = the ideal squat wave at YOUR tempo: from standing (180\u00b0 knee) down to thigh-parallel (\u2248100\u00b0) and back to full extension, same depth every rep. Blue = your measured knee angle. Waves that turn early = shallow reps; growing gaps between successive bottoms = depth fading with fatigue." };
     }
-  } catch { /* a missing graph must never break the report */ }
+    curveDiag.reason = `no curve defined for "${rep.mode}"`;
+  } catch (e) {
+    curveDiag.reason = `curve failed: ${e?.message || e}`;   // a missing graph must never break the report
+  }
   return null;
 }
 
@@ -3179,3 +3196,16 @@ $("analyzeBtn").onclick = async () => {
 };
 
 initHeightSelects();
+
+/* Diagnostics handle. app.js is a module, so nothing outside it — including a
+   test harness or a developer console — can otherwise see what was measured.
+   Read-only getters, no side effects: window.JumpLab.samples, .lastCfg,
+   .report, .movementCurve(report) tell you exactly why a graph did or didn't
+   render. Safe to ignore in normal use. */
+window.JumpLab = {
+  version: APP_VERSION,
+  movementCurve, hipForceTrace, chartCanvas, bodyScale, curveDiag,
+  get samples() { return samples; },
+  get lastCfg() { return lastCfg; },
+  get report() { return lastReport; },
+};
