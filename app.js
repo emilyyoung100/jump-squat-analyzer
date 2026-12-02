@@ -2339,7 +2339,7 @@ function movementCurve(rep) {
         }
         return pts;
       };
-      let you = [], ideal = [], asForce = false;
+      let you = [], ideal = [], ideal2 = null, asForce = false;
       /* Force needs a second derivative, which only survives on fast, steady
          footage; otherwise the centre-of-mass height curve says the same
          coaching story from data the video can actually carry. */
@@ -2379,19 +2379,37 @@ function movementCurve(rep) {
            and height, because this graph is about how the jump is shaped — how
            high it is, the score already judges. */
         const dip = Math.max(12, Math.min(40, (lastCfg.heightCm || 170) * 0.15));
-        const iPk = raw.reduce((b, p, i) => p.y > raw[b].y ? i : b, 0);
-        const backDown = raw.slice(iPk).find(p => p.y <= 0);
-        const airMs = Math.min(1200, Math.max(80, Number.isFinite(backDown?.x) ? backDown.x
-          : Number.isFinite(rep.ev?.landT) ? (rep.ev.landT - best.t0) * 1000 : 450));
-        const jumpCm = Math.max(3, Math.min(90, raw[iPk].y));
         const land = dip * 0.55;
-        ideal = idealHeightTemplate(dip, airMs, land, jumpCm);
-        if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
-        /* If the analyzer's two height methods disagree, the blue arc (raw hip
-           trace) and the dashed arc (flight-timed parabola) cannot line up. Say
-           which one is lying rather than let the picture look like bad form. */
-        if (gm && gm.flightValid === false) capText += ` Note before the technique verdict: this clip's flight timing and hip rise disagree (flight time implies ${(gm.hFromFlight * 100).toFixed(1)} cm, hips rose ${(gm.hipRise * 100).toFixed(1)} cm), which is the same disagreement the report warns about — the dashed flight arc is drawn from flight time, the blue one is the raw hip trace. That gap is a CAMERA problem (zoom, pan, or feet cropping out), not a form problem; judge the countermovement dip and the landing, and reshoot per the report's filming note.`;
-        capText = `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc, or hips sinking deep after touchdown, is the landing giving back what the takeoff earned. How HIGH you jump is what the score judges; this graph is about how you get there.`;
+        const capHead = `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive`;
+        const capTail = `Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. How HIGH you jump is what the score judges; this graph is about how you get there.`;
+        if (gm && gm.flightValid === false) {
+          /* The two height methods disagree, so a dashed flight arc would be a
+             guess built from numbers the app has already told the user not to
+             trust — and an impossible one (a tall apex squeezed into a short
+             flight). Draw only what both methods agree on: the countermovement
+             down to takeoff, and the landing absorption as its own segment. */
+          ideal = [[-650, 0], [-470, -dip * 0.3], [-300, -dip * 0.85], [-160, -dip], [-40, -dip * 0.55], [0, 0]]
+            .map(([x, y]) => ({ x, y })).filter(p => p.x >= -650 && p.x <= 650);
+          if (ideal.length < 4) { curveDiag.reason = "jump curve: the countermovement template fell outside the clip window"; return null; }
+          const landX = Number.isFinite(rep.ev?.landT) ? (rep.ev.landT - best.t0) * 1000 * kT : NaN;
+          if (Number.isFinite(landX) && landX > 0 && landX < 620) {
+            ideal2 = [[landX, 0], [landX + 110, -land * 0.6], [landX + 200, -land],
+                      [landX + 340, -land * 0.4], [landX + 520, -4], [650, 0]]
+              .map(([x, y]) => ({ x, y })).filter(p => p.x <= 650);
+            if (ideal2.length < 3) ideal2 = null;
+          }
+          capText = `${capHead}, and the landing absorbed over about ${land.toFixed(0)} cm — but the dashed line STOPS at takeoff. ${capTail} Read the SHAPE where both measurements agree: a blue wave that turns above the dashed bottom is a shallow countermovement, and hips sinking deep after touchdown is the landing giving back what the takeoff earned. Why the flight is left out: this clip's two height methods disagree (flight time implies ${(gm.hFromFlight * 100).toFixed(1)} cm, hips rose ${(gm.hipRise * 100).toFixed(1)} cm), the same disagreement the report warns about. A flight arc built from either number would be a guess, not a target — that gap is a CAMERA problem (zoom, pan, feet cropping out), not a form problem. Reshoot per the report's filming note to unlock the flight comparison.`;
+          curveDiag.reason += ` \u2014 flight arc withheld: the two height methods disagree`;
+        } else {
+          const iPk = raw.reduce((b, p, i) => p.y > raw[b].y ? i : b, 0);
+          const backDown = raw.slice(iPk).find(p => p.y <= 0);
+          const airMs = Math.min(1200, Math.max(80, Number.isFinite(backDown?.x) ? backDown.x
+            : Number.isFinite(rep.ev?.landT) ? (rep.ev.landT - best.t0) * 1000 : 450));
+          const jumpCm = Math.max(3, Math.min(90, raw[iPk].y));
+          ideal = idealHeightTemplate(dip, airMs, land, jumpCm);
+          if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
+          capText = `${capHead}, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. ${capTail} Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc, or hips sinking deep after touchdown, is the landing giving back what the takeoff earned.`;
+        }
       }
       curveDiag.jumpView = asForce ? "force" : "hip height";
       curveDiag.reason = `rendered (${asForce ? "force" : "hip height"} view, ${you.length} frames, ${best.pre} before / ${best.post} after takeoff)`;
@@ -2405,7 +2423,9 @@ function movementCurve(rep) {
         title: "Hip (centre-of-mass) height through the jump \u2014 you vs. ideal",
         xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "hip height vs. quiet stance (cm, estimated)",
         zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
-        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
+        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal },
+                 ...(ideal2 ? [{ color: "#94a3b8", dash: [14, 10], pts: ideal2 }] : []),
+                 { color: "#2563eb", pts: you }],
         legend: [{ label: "ideal jump-squat height curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
       });
       return c && { url: c.toDataURL("image/png"), cap: capText };
