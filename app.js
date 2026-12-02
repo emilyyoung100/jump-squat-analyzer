@@ -3282,6 +3282,34 @@ $("pdfBtn").onclick = async () => {
     }
     y += 3;
 
+    /* Movement curve — the SAME figure the screen draws (ideal template dashed
+       over the measured trace), rebuilt here from the same samples through the
+       same function, so the PDF and the page can never disagree. PNG, full page
+       width, caption wrapped underneath. If the clip had too little clean data
+       for an honest graph, movementCurve returns null and the section is simply
+       absent — a missing graph must never cost the user their report. */
+    let curve = null;
+    try { curve = movementCurve(r); } catch { curve = null; }
+    if (curve && typeof curve.url === "string" && curve.url.startsWith("data:image")) {
+      const iw = W - 2 * M, ih = iw * 0.58;                 // chart canvases are 1000x580
+      need(16 + ih + 8);                                    // keep heading with its figure
+      section("Movement curve — you vs. ideal");
+      for (const g of [{ url: curve.url, cap: curve.cap },
+                       ...(curve.url2 ? [{ url: curve.url2, cap: curve.cap2 }] : [])]) {
+        try {
+          const capL = wrap(g.cap || "", W - 2 * M);
+          need(ih + 6);
+          doc.addImage(g.url, "PNG", M, y, iw, ih);
+          doc.setDrawColor(226, 232, 240); doc.setLineWidth(0.3); doc.rect(M, y, iw, ih);
+          y += ih + 2.6;
+          doc.setFont("helvetica", "normal"); doc.setFontSize(8.2); setText(sub);
+          doc.text(capL, M, y + 2.4);
+          y += capL.length * 3.3 + 5;
+        } catch { /* an image that will not embed must not sink the report */ }
+      }
+      y += 2;
+    }
+
     /* repetition breakdown — every rep listed, rejected ones name their rule */
     if (Array.isArray(r.reps) && r.reps.length) {
       section("Repetition breakdown");
