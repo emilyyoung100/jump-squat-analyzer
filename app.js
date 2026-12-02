@@ -2256,6 +2256,29 @@ function hipForceTrace(kT) {
   curveDiag.force = { frames: k.aFrames, medAbsA: +k.medAbsA.toFixed(1) };
   return { t: k.t, a: k.a };
 }
+/* ── Ideal rep templates for the jump graph, aligned on takeoff at 0 ms.
+   Pure functions of nothing but stature-scaled depth and this athlete's own
+   air time, so the shape can be unit-tested without a browser. Scaled by
+   STATURE, never by the athlete's own depth — otherwise a shallow jump would
+   be graded against a shallow ideal and always look fine. */
+const jumpCmFromAir = airMs => 9.81 * (airMs / 1000) ** 2 / 8 * 100;
+function idealForceTemplate() {
+  /* % bodyweight: stance 100 → countermovement UNLOAD dip → propulsive peak
+     just before takeoff → zero through flight → landing impact → settle */
+  return [[-600, 100], [-450, 55], [-300, 35], [-150, 120], [-60, 240], [-5, 130],
+          [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
+    .map(([x, y]) => ({ x, y }));
+}
+function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 0.55) {
+  const jumpCm = jumpCmFromAir(airMs);
+  return [[-650, 0], [-470, -dipCm * 0.3], [-300, -dipCm * 0.85], [-160, -dipCm], [-40, -dipCm * 0.55]]
+    .map(([x, y]) => ({ x, y }))
+    .concat([0.15, 0.35, 0.5, 0.65, 0.85].map(u => ({ x: airMs * u, y: 4 * jumpCm * u * (1 - u) })))
+    .concat([[airMs, 0], [airMs + 110, -landCm * 0.6], [airMs + 200, -landCm],
+             [airMs + 340, -landCm * 0.4], [airMs + 520, -4], [650, 0]].map(([x, y]) => ({ x, y })))
+    .filter(p => p.x >= -650 && p.x <= 650)
+    .sort((a, b) => a.x - b.x);
+}
 function movementCurve(rep) {
   try {
     if (!samples.length || !lastCfg) { curveDiag.reason = "no samples/config yet"; return null; }
@@ -2313,11 +2336,7 @@ function movementCurve(rep) {
           .filter(p => p.y > -60 && p.y < 900);
         if (raw.length >= 12) {
           you = raw; asForce = true;
-          /* %BW vs ms-to-takeoff: stance → countermovement UNLOAD dip → drive
-             peak just before takeoff → zero through flight → landing impact */
-          ideal = [[-600, 100], [-450, 55], [-300, 35], [-150, 120], [-60, 240], [-5, 130],
-                   [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
-            .map(([x, y]) => ({ x, y }));
+          ideal = idealForceTemplate();
         }
       }
       let capText = "";
@@ -2330,22 +2349,15 @@ function movementCurve(rep) {
           return null;
         }
         you = raw;
-        /* Ideal centre-of-mass rep, scaled by stature and THIS athlete's flight
-           time: a full countermovement, a clean parabolic flight, an absorbed
-           landing. Stature, not their own depth, so a shallow dip still looks
-           shallow next to it. */
+        /* Ideal centre-of-mass rep: a full countermovement, a clean parabolic
+           flight, an absorbed landing. Depth is scaled by stature (15% of
+           height, clamped to a human 12–40 cm), flight by measured air time. */
         const dip = Math.max(12, Math.min(40, (lastCfg.heightCm || 170) * 0.15));
         const airMs = Number.isFinite(rep.ev?.landT) && Number.isFinite(rep.ev?.takeoffT)
           ? Math.min(900, Math.max(80, (rep.ev.landT - rep.ev.takeoffT) * 1000)) : 450;
-        const jumpCm = Math.max(3, Math.min(80, 9.81 * (airMs / 1000) ** 2 / 8 * 100));
+        const jumpCm = Math.max(3, Math.min(80, jumpCmFromAir(airMs)));
         const land = dip * 0.55;
-        ideal = [[-650, 0], [-470, -dip * 0.3], [-300, -dip * 0.85], [-160, -dip], [-40, -dip * 0.55]]
-          .concat([0.15, 0.35, 0.5, 0.65, 0.85].map(u => ({ x: airMs * u, y: 4 * jumpCm * u * (1 - u) })))
-          .concat([[airMs, 0], [airMs + 110, -land * 0.6], [airMs + 200, -land],
-                   [airMs + 340, -land * 0.4], [airMs + 520, -4], [650, 0]])
-          .map(([x, y]) => ({ x, y }))
-          .filter(p => p.x >= -650 && p.x <= 650)
-          .sort((a, b) => a.x - b.x);
+        ideal = idealHeightTemplate(dip, airMs, land);
         if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
         capText = `Grey dashed = a textbook jump squat at your flight time: hips sink about ${dip.toFixed(0)} cm in the countermovement, a smooth parabolic flight arc peaking near ${jumpCm.toFixed(0)} cm, then the landing absorbed over another ${land.toFixed(0)} cm. Blue = your hip height (hip midpoint \u2248 centre of mass, estimated from pose). Read the SHAPE: how deep and how brisk the dip is, whether the flight arc is clean, and how far the hips sink after landing. The dashed curve is scaled by your height and air time, not by your depth \u2014 so a shallow countermovement shows up as a shallow blue wave.`;
       }
