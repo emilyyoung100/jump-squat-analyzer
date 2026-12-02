@@ -30,7 +30,7 @@ const LM = {
 const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB)\b/;
 const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)", "function subFrameEdge(samples, trace, a, b, level)",
              "function bodyScale(samples, heightCm)", "function ramp(x, pts)",
-             "function analyzeSquat(samples, cfg)", "function analyzeBurpee(samples, cfg)",
+             "function analyzeSquat(samples, cfg)", "function analyzeBurpee(samples, cfg)", "function standLineOf(vals, nearAir, fallback = NaN)",
              "function analyzeJump(samples, cfg)", "function jumpFeedback(s, m)", "function jumpPerspective(cm, cfg, bench, levelExp)",
              "function qualityGate(samples, cfg, mode)", "function subjectCrops(samples, vw, vh)"];
 const body = [
@@ -251,7 +251,12 @@ function burpeeFrames(phase, lift = 0) {
   return p;
 }
 function burpeeClip(reps, withJump, floorPhase = "plank") {
-  const cyc = 0.5 + 1.2 + 0.3 + (withJump ? 0.35 : 0) + 0.45;
+  /* The jump is BALLISTIC (a parabola), not a sine: flight time and hip rise are the
+     two independent height measurements the app cross-checks, and a sine lift is not a
+     jump — a 0.35 s sine that raises the body 23 cm implies ~10 cm of ballistic flight,
+     so the honest analyzer reports the two methods disagreeing. */
+  const jT = withJump ? 0.44 : 0;                  // 34 px ≈ 23 cm of flight = 0.44 s
+  const cyc = 0.5 + 1.2 + 0.3 + jT + 0.45;
   const out = [];
   for (let t = 0; t < reps * cyc + 0.6; t += 1 / 30) {
     const x = t % cyc;
@@ -259,7 +264,7 @@ function burpeeClip(reps, withJump, floorPhase = "plank") {
     else if (x < 1.5) out.push({ t, pts: burpeeFrames(floorPhase === "knee" ? (x > 0.9 && x < 1.3 ? "kneedeep" : "knee")
                                                                              : (x > 0.9 && x < 1.3 ? "deep" : "plank")) });
     else if (x < 1.8) out.push({ t, pts: burpeeFrames("stand") });
-    else if (withJump && x < 2.15) out.push({ t, pts: burpeeFrames("stand", Math.sin(Math.PI * (x - 1.8) / 0.35) * 34) });
+    else if (withJump && x < 1.8 + jT) { const u = (x - 1.8) / jT; out.push({ t, pts: burpeeFrames("stand", 4 * 34 * u * (1 - u)) }); }
     else out.push({ t, pts: burpeeFrames("stand") });
   }
   return out;
@@ -274,6 +279,35 @@ check("burpee: flight gives a real jump height", repBp.metrics[5][1].includes("i
 check("burpee: score in range", repBp.score >= 0 && repBp.score <= 100, repBp.score);
 check("burpee: position row says standard when toes are on the floor",
   repBp.metrics[1][1] === "Standard (toes)", repBp.metrics[1][1]);
+/* The graph yardstick has to ship with the report: floor-referenced hip height, the
+   level the athlete HOLDS standing, the phase masks, and every chain's takeoff — and
+   the two independent height measurements have to agree on clean footage, or the
+   dashed flight arc on the graph would be a guess. */
+{
+  const medl = a => { const v = [...a].sort((x, y) => x - y); return v[v.length >> 1]; };
+  const clip = burpeeClip(3, true), g = repBp.geom || {};
+  const plank = (g.hipHm || []).filter((_, i) => (g.floorMask || [])[i]);
+  check("burpee: ships the hip-height trace and standing line its graphs draw",
+    Array.isArray(g.hipHm) && g.hipHm.length === clip.length && Number.isFinite(g.base),
+    `${(g.hipHm || []).length}/${clip.length} frames, base ${g.base}`);
+  check("burpee: floor and airborne frames are marked for the whole-chain graph",
+    (g.floorMask || []).some(Boolean) && (g.nearAir || []).some(Boolean) && plank.length >= 5,
+    `${(g.floorMask || []).filter(Boolean).length} floor, ${(g.nearAir || []).filter(Boolean).length} air`);
+  check("burpee: the standing line is the standing hip, not the plank level",
+    g.base - medl(plank) > 0.1,
+    `standing ${(g.base * 100).toFixed(0)} cm vs plank ${(medl(plank) * 100).toFixed(0)} cm`);
+  check("burpee: each chain's takeoff, apex and landing timed in order",
+    (g.takeoffTimes || []).length === 3 && g.takeoffTimes.every(t => t.t0 < t.apexT && t.apexT < t.landT),
+    JSON.stringify((g.takeoffTimes || []).map(t => [t.t0, t.apexT, t.landT].map(x => +x.toFixed(2)))));
+  check("burpee: the two height methods agree on clean footage (flight time vs hip rise)",
+    (g.takeoffTimes || []).some(t => t.valid),
+    JSON.stringify((g.takeoffTimes || []).map(t => ({ rise: +(t.hipRise || 0).toFixed(3), fly: +(t.hFromFlight || 0).toFixed(3), ok: !!t.valid }))));
+  check("burpee: the 'hips actually rose' row is in the metric table",
+    repBp.metrics.some(m => /hips actually rose/.test(m[0])), JSON.stringify(repBp.metrics.map(m => m[0])));
+  check("burpee: each coaching cue is pinned to its own frame, not one shared instant",
+    new Set((repBp.feedback || []).filter(f => f.t != null).map(f => f.t.toFixed(2))).size >= 3,
+    JSON.stringify((repBp.feedback || []).filter(f => f.t != null).map(f => `${f.area}@${(+f.t).toFixed(2)}`)));
+}
 /* push-up without the jump = incomplete chain, named — never counted as a burpee */
 const repBno = analyzeBurpee(burpeeClip(2, false), CFG({}));
 check("burpee: missing link rejected and named",

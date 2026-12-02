@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.3 · 2026-11-28";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.8.4 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
 
 /* ---------- landmark indices ---------- */
 const LM = {
@@ -1675,6 +1675,27 @@ function analyzeBurpee(samples, cfg) {
       const sgn = Math.abs(dxL) >= Math.abs(dyL) ? Math.sign(dxL) || 1 : Math.sign(dyL) || 1;
       dev = Math.max(0, cross * sgn) / (Math.hypot(dxL, dyL) + 1e-6) / ppm;   // only BELOW the line is sag; a chest-lowering line is not sag
     }
+    /* The frame worth LOOKING at for this fault is where the line is at its worst,
+       which is not necessarily the frame where the elbow is lowest — and a coaching
+       snapshot has to show the frame the advice is about. The SCORE keeps reading the
+       bottom frame (that is what the rule was calibrated on); only the picture moves. */
+    let sagAt = elbowAt, sagWorst = dev;
+    for (let i = f.a; i <= f.b; i++) {
+      const q = at(i);
+      const s2 = mid(q[LM.L_SHO], q[LM.R_SHO]), h2 = mid(q[LM.L_HIP], q[LM.R_HIP]);
+      let d2;
+      if (rowVariant === "knee") {
+        const kn2 = mid(q[LM.L_KNE], q[LM.R_KNE]);
+        d2 = Math.max(0, (140 - ang(s2, h2, kn2)) * 0.0018);
+      } else {
+        const an2 = mid(q[LM.L_ANK], q[LM.R_ANK]);
+        const dx2 = an2.x - s2.x, dy2 = an2.y - s2.y;
+        const cr2 = dx2 * (h2.y - s2.y) - dy2 * (h2.x - s2.x);
+        const sg2 = Math.abs(dx2) >= Math.abs(dy2) ? Math.sign(dx2) || 1 : Math.sign(dy2) || 1;
+        d2 = Math.max(0, cr2 * sg2) / (Math.hypot(dx2, dy2) + 1e-6) / ppm;
+      }
+      if (d2 > sagWorst) { sagWorst = d2; sagAt = i; }
+    }
     const getUp = fl ? (fl.t0 - samples[f.b].t) * kT : null;
     const tFlight = fl ? (fl.t1 - fl.t0) * kT : null;
     const h = tFlight !== null ? 9.81 * tFlight * tFlight / 8 : null;
@@ -1684,7 +1705,8 @@ function analyzeBurpee(samples, cfg) {
     if (getUp !== null && getUp > 2.0) why.push(`slow transition (${getUp.toFixed(1)} s floor→air)`);
     if (minElbow > 100) why.push("shallow push-up");
     if (dev > 0.10) why.push(rowVariant === "knee" ? "hips piking over the knee line" : "hip sag in the plank");
-    return { f, fl, t: samples[f.a].t, minElbow, sag: dev, getUp, tFlight, h, variant: rowVariant,
+    return { f, fl, t: samples[f.a].t, minElbow, elbowT: samples[elbowAt].t, sag: dev, sagWorst,
+             sagT: samples[sagAt].t, getUp, tFlight, h, variant: rowVariant,
              cells: [`push-up ${minElbow.toFixed(0)}°${rowVariant === "knee" ? " ·knees" : ""}`,
                      getUp !== null ? `→air ${getUp.toFixed(2)} s` : "→air —",
                      tFlight !== null ? `flight ${(tFlight * 1000).toFixed(0)} ms · ${showIn(h * 100)}` : "no flight"],
@@ -1695,6 +1717,41 @@ function analyzeBurpee(samples, cfg) {
       cells: ["no push-up", `flight ${((x.t1 - x.t0) * kT * 1000).toFixed(0)} ms`],
       compliant: false, why: "air with no push-up before it — not a full chain" });
   rows.sort((a, b) => a.t - b.t);
+
+  /* ---- the graph's yardstick: the SAME ruler the score and the Jump tab use ----
+     Hip height above the detected floor line (a floor-referenced height survives a
+     panning camera, a whole-clip average does not), zeroed at the level the athlete
+     HOLDS between chains. Then each chain's jump is checked exactly the way the Jump
+     tab checks one: the flight time implies a height, and the hips must actually
+     have risen that far, or the dashed flight arc would be a guess about a jump this
+     camera never measured. */
+  const hipHm = smooth(samples.map(s => (floorY - mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]).y) / ppm), 5);
+  const airPad = Math.max(2, Math.round(0.15 * (n / Math.max(1e-3, samples.at(-1).t - samples[0].t))));
+  const nearAir = air.map((_, i) => {
+    for (let j = Math.max(0, i - airPad); j <= Math.min(n - 1, i + airPad); j++) if (air[j]) return true;
+    return false;
+  });
+  const standL = standLineOf(hipHm, nearAir, med(hipHm));
+  const floorMask = samples.map((_, i) => floors.some(r => i >= r.a && i <= r.b));
+  const takeoffTimes = [];
+  for (const r of rows) {
+    if (!r.fl) continue;
+    let ai = r.fl.a, av = -Infinity;
+    for (let i = Math.max(0, (r.f ? r.f.b : r.fl.a - 6)); i <= Math.min(n - 1, r.fl.b + 2); i++)
+      if (Number.isFinite(hipHm[i]) && hipHm[i] > av) { av = hipHm[i]; ai = i; }
+    const hipRise = Number.isFinite(av) ? Math.max(0, av - standL.line) : null;
+    /* Time the flight from the run itself, not from the row's field: a flight with no
+       push-up in front of it is recorded as a broken chain and left those fields empty,
+       but the jump is still there on the film and the graph has to say how high it was. */
+    const tf = r.tFlight ?? (r.fl.t1 - r.fl.t0) * kT;
+    const hFly = Number.isFinite(r.h) && r.h > 0 ? r.h : 9.81 * (tf || 0) ** 2 / 8;
+    const agrees = hipRise !== null && hipRise > 0.02 && hFly > hipRise * 0.45 && hFly < hipRise * 2.2;
+    r.apexT = samples[ai].t; r.hipRise = hipRise; r.agrees = agrees;
+    takeoffTimes.push({ t0: r.fl.t0, landT: r.fl.t1, apexT: samples[ai].t,
+      fEndT: r.f ? samples[r.f.b].t : null, hipRise, hFromFlight: hFly, agrees,
+      valid: !!agrees && (tf || 0) >= 0.10 && (tf || 0) <= 1.2 });
+  }
+  const feat = takeoffTimes.find(x => x.valid) || takeoffTimes.at(-1) || null;
   const compliant = rows.filter(x => x.compliant);
   const med_ = a => { const v = a.filter(Number.isFinite); return v.length ? med(v) : null; };
   const elbowMed = med_(rows.map(r => r.minElbow)), getUpMed = med_(rows.map(r => r.getUp));
@@ -1724,7 +1781,29 @@ function analyzeBurpee(samples, cfg) {
   const wSum = parts.reduce((t, [, v, w]) => t + (v === null ? 0 : w), 0) || 1;
   const score = Math.round(parts.reduce((t, [, v, w]) => t + (v === null ? 0 : v * w), 0) / wSum);
 
-  const evT = rows.at(Math.floor(rows.length / 2))?.t ?? null;
+  /* Each cue is pinned to the frame it is actually ABOUT, not to one shared
+     instant: five cards all pointing at the same second would put one screenshot in
+     the PDF report, where five different frames — the chest at the bottom of the
+     push-up, the feet recovering, the apex of the jump, the worst plank line, the
+     chain that skipped a link — are the evidence behind the verdicts. */
+  const midRow = rows.at(Math.floor(rows.length / 2)) ?? null;
+  const depthRow = elbowMed === null ? null
+    : rows.filter(r => Number.isFinite(r.minElbow) && Number.isFinite(r.elbowT))
+        .reduce((b, r) => b === null || Math.abs(r.minElbow - elbowMed) < Math.abs(b.minElbow - elbowMed) ? r : b, null);
+  const sagRow = sagMed === null ? null
+    : rows.filter(r => Number.isFinite(r.sagWorst) && Number.isFinite(r.sagT))
+        .reduce((b, r) => (b === null || r.sagWorst > b.sagWorst) ? r : b, null);
+  const missRow = rows.find(r => !r.compliant) ?? null;
+  const floorEnd = midRow?.f ? samples[midRow.f.b].t : null;
+  const evT = midRow?.t ?? null;
+  const cueT = {
+    push: depthRow?.elbowT ?? evT,
+    trans: feat && Number.isFinite(feat.fEndT) ? (feat.fEndT + feat.t0) / 2
+      : feat && floorEnd !== null ? (floorEnd + feat.t0) / 2 : evT,
+    jump: feat?.apexT ?? evT,
+    sag: sagRow?.sagT ?? evT,
+    miss: missRow?.t ?? evT
+  };
   const rep = {
     mode: variant === "knee" ? "Burpee — knee variation (push-up + jump chain)" : "Burpee — push-up + jump chain",
     score, subs,
@@ -1735,10 +1814,22 @@ function analyzeBurpee(samples, cfg) {
       ["Push-up depth (elbow @ bottom)", elbowMed !== null ? `${elbowMed.toFixed(0)}°` : "n/a", elbowMed !== null && elbowMed <= 100 ? "chest down ✓" : "shallow"],
       ["Floor → air transition", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 1.2 ? "explosive ✓" : getUpMed !== null && getUpMed <= 2 ? "acceptable" : "grinding"],
       ["Flight time", flightMed !== null ? `${(flightMed * 1000).toFixed(0)} ms` : "n/a", ""],
-      ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100) : "no flight detected"]
-    ],
+      ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100) : "no flight detected"],
+      feat ? ["Jump height (hips actually rose)", feat.hipRise !== null ? showIn(feat.hipRise * 100) : "n/a",
+        feat.valid ? `the flight time and the hip rise agree on this jump${hMed === null ? " — the row above only averages chains that passed every rule" : ""}`
+          : `disagree: flight time implies ${showIn(feat.hFromFlight * 100)}, hips rose ${showIn((feat.hipRise || 0) * 100)} — a camera problem, not a form problem`] : null
+    ].filter(Boolean),
     reps: rows.map(r => ({ t: r.t, cells: r.cells, compliant: r.compliant, why: r.why }))
   };
+  /* The movement-curve graph draws on these numbers, so they have to be the ones
+     the score was judged on: floor-referenced hip height, the level the athlete
+     holds standing, which frames are airborne or on the floor, and the takeoff of
+     every chain this clip actually measured. */
+  rep.geom = { hipHm, base: standL.line, standHow: standL.how, ppm, floorY, nearAir, floorMask,
+    takeoffTimes, quietFrames: standL.frames,
+    flightValid: !!feat?.valid, agrees: feat ? !!feat.agrees : false,
+    hipRise: feat ? feat.hipRise : null, hFromFlight: feat ? feat.hFromFlight : null };
+  rep.ev = feat ? { takeoffT: feat.t0, landT: feat.landT, apexT: feat.apexT } : {};
   rep.perspective = [
     { tier: "info", txt: `Burpee chain: floor phase → push-up → feet recovered → jump. ${rows.length} chain${rows.length === 1 ? "" : "s"} found, ${done} met all five rules (push-up to ~90°, transition under ~2 s, real flight, ${variant === "knee" ? "knee→hip→shoulder line" : "plank line"}, no missing link). This is the one mode that REQUIRES a mixed clip — it grades the transitions, so do not cut between exercises here.` },
     { tier: "info", txt: "Flight time is timed with the SAME sub-frame interpolated events as the Jump tab (one shared timer across modes) — the same jump run through either tab yields the same flight time. Transitions are measured floor-phase-end to takeoff — the clock that burpee scoring actually rewards." },
@@ -1749,22 +1840,31 @@ function analyzeBurpee(samples, cfg) {
   const F = [];
   const add = (level, area, tip, t = null) => F.push({ level, area, tip, t });
   if (elbowMed !== null) {
-    if (elbowMed > 100) add("bad", "Push-up", `The chest is not going down — elbow only reaches ${elbowMed.toFixed(0)}°. Lead with the chest, elbows back at ~45°, until a fist clears the floor. Half reps build half results.`, evT);
-    else add("good", "Push-up", `Solid push-up depth (elbow ${elbowMed.toFixed(0)}°) — the hard half of the burpee is honest here.`, evT);
+    if (elbowMed > 100) add("bad", "Push-up", `The chest is not going down — elbow only reaches ${elbowMed.toFixed(0)}°. Lead with the chest, elbows back at ~45°, until a fist clears the floor. Half reps build half results.`, cueT.push);
+    else add("good", "Push-up", `Solid push-up depth (elbow ${elbowMed.toFixed(0)}°) — the hard half of the burpee is honest here.`, cueT.push);
   }
   if (getUpMed !== null) {
-    if (getUpMed > 2) add("warn", "Transition", `${getUpMed.toFixed(1)} s from floor to takeoff — that is recovery, not a burpee. Feet recover with the hips low, then jump; think 'push, snap, fly'.`, evT);
-    else add("good", "Transition", `${getUpMed.toFixed(2)} s floor→air — the snap that makes burpees conditioning AND power.`, evT);
-  } else add("bad", "Transition", "No jump followed the floor work — that is a push-up, not a burpee. Finish the chain: recover the feet and leave the ground.", evT);
+    if (getUpMed > 2) add("warn", "Transition", `${getUpMed.toFixed(1)} s from floor to takeoff — that is recovery, not a burpee. Feet recover with the hips low, then jump; think 'push, snap, fly'.`, cueT.trans);
+    else add("good", "Transition", `${getUpMed.toFixed(2)} s floor→air — the snap that makes burpees conditioning AND power.`, cueT.trans);
+  } else if (!rows.some(r => r.f))
+    /* No floor phase anywhere in the clip: there is nothing to time a floor→air
+       transition FROM. Saying "no jump followed the push-up" here would blame the
+       athlete for the exact opposite of what the film shows. */
+    add("bad", "Transition", "The chain never starts on the floor, so there is no floor-to-air transition to time — the jumps in this clip have no plank in front of them. Either the push-up happens out of shot or the horizontal position is lost; retake from the side with the whole body in frame.", cueT.trans);
+  else add("bad", "Transition", "No jump followed the floor work — that is a push-up, not a burpee. Finish the chain: recover the feet and leave the ground.", cueT.trans);
   if (hMed !== null) {
-    if (hMed * 100 < 6) add("warn", "Jump", `Only ${showIn(hMed * 100)} of height off the floor — the legs are saved by the time the jump comes. Keep the hips low through the recovery so the countermovement is loaded.`, evT);
-    else add("good", "Jump", `${showIn(hMed * 100)} of jump height at the end of a burpee is real posterior-chain power under fatigue.`, evT);
-  }
+    if (hMed * 100 < 6) add("warn", "Jump", `Only ${showIn(hMed * 100)} of height off the floor — the legs are saved by the time the jump comes. Keep the hips low through the recovery so the countermovement is loaded.`, cueT.jump);
+    else add("good", "Jump", `${showIn(hMed * 100)} of jump height at the end of a burpee is real posterior-chain power under fatigue.`, cueT.jump);
+  } else if (feat && feat.hipRise !== null)
+    /* The chains' average height is empty (no compliant chain), but the film still has
+       a jump in it and the graph shows it — say what was measured and why the score
+       could not use it, and put a snapshot on the frame the jump is about. */
+    add("info", "Jump", `${showIn(feat.hipRise * 100)} of hip rise on the jump this clip does contain. Its flight time disagrees with that, so the height the score would use is withheld and the graph is drawn without a dashed flight arc — read the SHAPE of the countermovement and landing there.`, cueT.jump);
   if (sagMed !== null && sagMed > 0.10) add("warn", "Plank line", variant === "knee"
     ? `Hips push ${showIn(sagMed * 100)} above the knee→shoulder line — the pike replaces the push-up. The knee→hip→shoulder line should stay straight and lower as one piece; brace the abs and drop the chest, not the hips.`
-    : `Hips sag ${showIn(sagMed * 100)} below the shoulder→ankle line — the core quits mid-chain. Brace before the drop, squeeze glutes at the bottom.`, evT);
+    : `Hips sag ${showIn(sagMed * 100)} below the shoulder→ankle line — the core quits mid-chain. Brace before the drop, squeeze glutes at the bottom.`, cueT.sag);
   const missing = rows.filter(r => !r.compliant && /no jump|air with no/.test(r.why)).length;
-  if (missing) add("warn", "Chain completion", `${missing} of ${rows.length} chains skipped a link — each is listed in the breakdown with what is missing. A burpee with the jump removed is a different exercise; the score should not pretend otherwise.`, evT);
+  if (missing) add("warn", "Chain completion", `${missing} of ${rows.length} chains skipped a link — each is listed in the breakdown with what is missing. A burpee with the jump removed is a different exercise; the score should not pretend otherwise.`, cueT.miss);
   add("info", "Programming", `Burpee sets: 5×10 with 60 s rest for work capacity, 10×3 max-speed with 45 s rest for power — the transition time is the metric to watch across sessions (history saves it).`, null);
   if (variant === "knee") add("info", "Progression", `Knee burpees are the right regression while the push-up line drifts — progress by doing the first rep of each set with toes back, then finish on knees, and grow the toes-back count weekly. The transition and jump are already trained at full value here.`, null);
   rep.feedback = F;
@@ -2304,14 +2404,19 @@ function clipWindow(pts, lo, hi) {
   }
   return out;
 }
-function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 1.2, jumpCm = jumpCmFromAir(airMs)) {
-  const pts = [[-650, 0], [-470, -dipCm * 0.3], [-300, -dipCm * 0.85], [-160, -dipCm], [-40, -dipCm * 0.55]]
+function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 1.2, jumpCm = jumpCmFromAir(airMs), loMs = -650, hiMs = 650) {
+  /* The countermovement half is spread over whatever time the window actually gives
+     it (a burpee's jump is born out of the plank, so its window can start late); the
+     shape stays the textbook one, and at the default 650 ms it is the same curve. */
+  const pre = Math.max(200, -loMs);
+  const pts = [[-pre, 0], [-pre * 0.72, -dipCm * 0.3], [-pre * 0.46, -dipCm * 0.85],
+               [-pre * 0.25, -dipCm], [-pre * 0.06, -dipCm * 0.55]]
     .map(([x, y]) => ({ x, y }))
     .concat([0.15, 0.35, 0.5, 0.65, 0.85].map(u => ({ x: airMs * u, y: 4 * jumpCm * u * (1 - u) })))
     .concat([[airMs, 0], [airMs + 110, -landCm * 0.6], [airMs + 200, -landCm],
              [airMs + 340, -landCm * 0.4], [airMs + 520, -4], [airMs + 700, 0]].map(([x, y]) => ({ x, y })))
     .sort((a, b) => a.x - b.x);
-  return clipWindow(pts, -650, 650);
+  return clipWindow(pts, loMs, hiMs);
 }
 /* Ideal squat body-centre wave: quiet stance → countermovement depth → full
    extension, repeated at the athlete's own tempo. This is the squat signal the
@@ -2332,6 +2437,33 @@ function idealDepthWaveTemplate(dipCm, tBottom, halfDown, halfUp, tLo, tHi) {
   return clipWindow(pts.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y))
     .sort((a, b) => a.x - b.x), tLo, tHi);
 }
+/* The line the athlete HOLDS at full extension: the most populated 2 cm band
+   inside the top slice (within 10 cm under the 98th percentile) of the GROUNDED
+   hip values. A modal band rather than a percentile, because a percentile drifts
+   when a window holds barely any standing time and the whole trace then floats
+   above its own ideal; rather than the max, because one pose spike would set the
+   line. Airborne frames are excluded, or a jump becomes "standing". */
+function standLineOf(vals, nearAir, fallback = NaN) {
+  const grounded = [];
+  for (let i = 0; i < vals.length; i++)
+    if (Number.isFinite(vals[i]) && !(nearAir && nearAir[i])) grounded.push(vals[i]);
+  if (grounded.length < 8) return { line: fallback, how: "fallback baseline (too few grounded frames to find a stance band)", frames: grounded.length };
+  const srt = [...grounded].sort((a, b) => a - b);
+  const top = srt[Math.min(srt.length - 1, Math.floor(srt.length * 0.98))];
+  const band = grounded.filter(v => v >= top - 0.10);
+  const bins = new Map();
+  for (const v of band) {
+    const b = Math.floor((v - top) / 0.02);
+    bins.set(b, (bins.get(b) || 0) + 1);
+  }
+  let bestB = null, bestN = 0;
+  for (const [b, c] of bins) if (c > bestN) { bestN = c; bestB = b; }
+  if (bestB === null || bestN < 3) return { line: fallback, how: "fallback baseline (no held full-extension band)", frames: bestN };
+  return {
+    line: band.reduce((s, v) => (Math.floor((v - top) / 0.02) === bestB ? s + v : s), 0) / bestN,
+    how: `full-extension line (${bestN} frames held within 2 cm of it)`, frames: bestN
+  };
+}
 function movementCurve(rep) {
   try {
     if (!samples.length || !lastCfg) { curveDiag.reason = "no samples/config yet"; return null; }
@@ -2339,46 +2471,77 @@ function movementCurve(rep) {
     const reps = (rep.reps || []).filter(r => Number.isFinite(+r.t));
     const kT = lastCfg.timeScale || 1;
 
-    /* ── jump squat: the countermovement curve, you vs. a textbook rep ──────
+    /* ── jump squat — and the jump half of a burpee, on the same ruler ────────
        Two ways to draw the same event, best available first: the estimated
        FORCE trace (needs a clean second derivative of hip position) or, when
        the pose is too jittery for that, the hip-height / centre-of-mass trace,
        which only needs smoothed position and still shows the three things a
        coach reads — dip depth, flight arc, landing absorption. Both are
-       estimates: video pose is a noisy sensor, so the SHAPE is the message. */
-    if (mode.startsWith("jump")) {
+       estimates: video pose is a noisy sensor, so the SHAPE is the message.
+       A burpee uses the same figure for the jump it finishes with; what differs
+       is what the dashed line may claim (see isChain below) and what the second
+       figure shows (the whole chain, not a second joint angle). */
+    if (mode.startsWith("jump") || mode.startsWith("burpee")) {
+      const isChain = mode.startsWith("burpee");
+      /* do/while, so that every "this figure cannot be drawn" exit is a plain `break`
+         out of the jump figure instead of a return from the whole function: a burpee
+         still has a whole-chain figure to show even when its jumps are not measurable. */
+      let jumpFig = null;
+      do {
       const k = hipKinematics(kT);
-      if (!k) return null;
+      if (!k) break;
       /* Anchor on the jump that has footage on BOTH sides of takeoff: a flight
          detected in the opening frames has no countermovement behind it, and
          the countermovement is the half of the graph a coach actually reads. */
       const cands = [];
-      const scored = reps.find(r => r.scored);
-      if (scored) cands.push(+scored.t);
-      if (Number.isFinite(rep.ev?.takeoffT)) cands.push(+rep.ev.takeoffT);
-      for (const r of reps) cands.push(+r.t);
+      if (isChain) {
+        /* Only takeoffs this clip actually measured — a burpee's rep rows are timed
+           at the FLOOR phase, and centring a jump graph there would plot the plank. */
+        for (const j of (rep.geom?.takeoffTimes || [])) if (Number.isFinite(+j?.t0)) cands.push(j);
+      } else {
+        const scored = reps.find(r => r.scored);
+        if (scored) cands.push({ t0: +scored.t });
+        if (Number.isFinite(rep.ev?.takeoffT)) cands.push({ t0: +rep.ev.takeoffT });
+        for (const r of reps) cands.push({ t0: +r.t });
+      }
+      /* A burpee's jump sits directly on top of the plank, and through the plank the
+         hips sit some 60 cm BELOW the standing line. Those floor frames must not be
+         plotted in a jump window or ranked as pre-takeoff frames: the y-axis would be
+         scaled to the plank and the countermovement — the part a coach reads — would
+         flatten into a cliff. */
+      const gmA = rep.geom || {};
+      const skipFloor = isChain && Array.isArray(gmA.floorMask) && gmA.floorMask.length === k.t.length
+        ? gmA.floorMask : null;
       let best = null;
-      for (const t0 of cands) {
+      for (const cd of cands) {
+        const t0 = +cd.t0;
         if (!Number.isFinite(t0)) continue;
         let pre = 0, post = 0;
         for (let i = 0; i < k.t.length; i++) {
-          if (!Number.isFinite(k.ys[i])) continue;
+          if (!Number.isFinite(k.ys[i]) || (skipFloor && skipFloor[i])) continue;
           const ms = (k.t[i] - t0) * 1000 * kT;
           if (ms >= -650 && ms < 0) pre++;
           else if (ms >= 0 && ms <= 650) post++;
         }
         const rank = Math.min(pre, post) * 3 + pre + post;      // want both sides, then density
-        if (!best || rank > best.rank) best = { t0, pre, post, rank };
+        if (!best || rank > best.rank) best = { t0, pre, post, rank, cand: cd };
       }
       if (!best || best.pre + best.post < 12) {
         curveDiag.reason = `jump curve: no takeoff has enough frames around it (${best ? `${best.pre} before / ${best.post} after` : "none found"}, need 12)`;
-        return null;
+        break;
       }
-      const inWindow = (val, lo = -650, hi = 650) => {
+      /* The window never reaches back into the plank: it starts once the feet have come
+         off the floor, so the dashed ideal line only ever covers the time the athlete is
+         actually between the floor and the jump. */
+      const winHi = 650;
+      const winLo = isChain && Number.isFinite(best.cand.fEndT)
+        ? Math.max(-650, Math.min(-150, (best.cand.fEndT - best.t0) * 1000 * kT + 30)) : -650;
+      const inWindow = (val, lo = winLo, hi = winHi) => {
         const pts = [];
         for (let i = 0; i < k.t.length; i++) {
           const ms = (k.t[i] - best.t0) * 1000 * kT;
           if (ms < lo || ms > hi || !Number.isFinite(val[i])) continue;
+          if (skipFloor && skipFloor[i]) continue;
           pts.push({ x: ms, y: val[i] });
         }
         return pts;
@@ -2387,7 +2550,10 @@ function movementCurve(rep) {
       /* Force needs a second derivative, which only survives on fast, steady
          footage; otherwise the centre-of-mass height curve says the same
          coaching story from data the video can actually carry. */
-      if (k.fps >= 30 && k.aFrames >= 30 && k.medAbsA <= 4) {
+      /* A burpee always uses the HEIGHT view: a force trace needs a clean second
+         derivative of hip position, and a body snapping out of a plank at 20 fps does
+         not deliver one — the estimated acceleration curve of a burpee is mostly noise. */
+      if (!isChain && k.fps >= 30 && k.aFrames >= 30 && k.medAbsA <= 4) {
         const raw = inWindow(k.a).map(p => ({ x: p.x, y: (p.y + 9.81) / 9.81 * 100 }))
           .filter(p => p.y > -60 && p.y < 900);
         if (raw.length >= 18) {
@@ -2409,7 +2575,7 @@ function movementCurve(rep) {
         const raw = inWindow(above).map(p => ({ x: p.x, y: p.y * 100 }));
         if (raw.length < 12) {
           curveDiag.reason = `jump curve: only ${raw.length} usable hip-height frames around takeoff (need 12)`;
-          return null;
+          break;
         }
         you = raw;
         curveDiag.forceSkipped = k.fps < 30 ? `only ${k.fps.toFixed(0)} fps`
@@ -2425,18 +2591,32 @@ function movementCurve(rep) {
         const dip = Math.max(12, Math.min(40, (lastCfg.heightCm || 170) * 0.15));
         const land = dip * 1.2;   // per the method section: landing absorption is
                                   // DEEPER than the countermovement, not softer
-        const capHead = `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive`;
-        const capTail = `Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. How HIGH you jump is what the score judges; this graph is about how you get there.`;
-        if (gm && gm.flightValid === false) {
+        const capHead = isChain
+          ? `This window is the JUMP that ends the burpee \u2014 the plank itself is left out of it (the second graph shows the whole chain). Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive`
+          : `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive`;
+        const capTail = isChain
+          ? `Blue = your hip midpoint \u2248 centre of mass, measured exactly the way the burpee score measures the jump \u2014 height above the detected floor line, zero at the level you HOLD standing between chains. How HIGH that jump is, the score judges; this graph is about how you get there.`
+          : `Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. How HIGH you jump is what the score judges; this graph is about how you get there.`;
+        /* Judge the flight claim for THIS jump, not for the clip: in a burpee one jump
+           can be measurable and the next one not, and the analyzer has already compared
+           each flight time against how far the hips actually rose. */
+        const cd = best.cand || {};
+        const landT = Number.isFinite(cd.landT) ? cd.landT : rep.ev?.landT;
+        const hFly = Number.isFinite(cd.hFromFlight) ? cd.hFromFlight : gm?.hFromFlight;
+        const roseM = Number.isFinite(cd.hipRise) ? cd.hipRise : gm?.hipRise;
+        const noFlight = isChain ? cd.valid === false : !!(gm && gm.flightValid === false);
+        if (noFlight) {
           /* The two height methods disagree, so a dashed flight arc would be a
              guess built from numbers the app has already told the user not to
              trust — and an impossible one (a tall apex squeezed into a short
              flight). Draw only what both methods agree on: the countermovement
              down to takeoff, and the landing absorption as its own segment. */
-          ideal = [[-650, 0], [-470, -dip * 0.3], [-300, -dip * 0.85], [-160, -dip], [-40, -dip * 0.55], [0, 0]]
-            .map(([x, y]) => ({ x, y })).filter(p => p.x >= -650 && p.x <= 650);
-          if (ideal.length < 4) { curveDiag.reason = "jump curve: the countermovement template fell outside the clip window"; return null; }
-          const landX = Number.isFinite(rep.ev?.landT) ? (rep.ev.landT - best.t0) * 1000 * kT : NaN;
+          const preW = Math.max(200, -winLo);
+          ideal = [[-preW, 0], [-preW * 0.72, -dip * 0.3], [-preW * 0.46, -dip * 0.85],
+                   [-preW * 0.25, -dip], [-preW * 0.06, -dip * 0.55], [0, 0]]
+            .map(([x, y]) => ({ x, y })).filter(p => p.x >= winLo && p.x <= winHi);
+          if (ideal.length < 4) { curveDiag.reason = "jump curve: the countermovement template fell outside the clip window"; break; }
+          const landX = Number.isFinite(landT) ? (landT - best.t0) * 1000 * kT : NaN;
           if (Number.isFinite(landX) && landX > 0 && landX < 620) {
             ideal2 = [[landX, 0], [landX + 110, -land * 0.6], [landX + 200, -land],
                       [landX + 340, -land * 0.4], [landX + 520, -4], [650, 0]]
@@ -2446,16 +2626,16 @@ function movementCurve(rep) {
           const landNote = ideal2
             ? `the landing absorption is drawn as its OWN dashed segment after touchdown, sinking about ${land.toFixed(0)} cm`
             : `the landing itself falls outside this window`;
-          capText = `${capHead} — but the dashed flight arc is left out, and ${landNote}. ${capTail} Read the SHAPE where both measurements agree: a blue wave that turns above the dashed bottom is a shallow countermovement, and after touchdown the hips SHOULD sink deeper than the countermovement dip (a good landing absorbs more than the countermovement asked for) — what to fix is a blue landing that slams far past the dashed line or never climbs back. Why the flight is left out: this clip's two height methods disagree (flight time implies ${(gm.hFromFlight * 100).toFixed(1)} cm, hips rose ${(gm.hipRise * 100).toFixed(1)} cm), the same disagreement the report warns about. A flight arc built from either number would be a guess, not a target — that gap is a CAMERA problem (zoom, pan, feet cropping out), not a form problem. Reshoot per the report's filming note to unlock the flight comparison.`;
+          capText = `${capHead} — but the dashed flight arc is left out, and ${landNote}. ${capTail} Read the SHAPE where both measurements agree: a blue wave that turns above the dashed bottom is a shallow countermovement, and after touchdown the hips SHOULD sink deeper than the countermovement dip (a good landing absorbs more than the countermovement asked for) — what to fix is a blue landing that slams far past the dashed line or never climbs back. Why the flight is left out: the two height methods disagree for this rep (the flight time implies ${Number.isFinite(hFly) ? (hFly * 100).toFixed(1) : "n/a"} cm, the hips actually rose ${Number.isFinite(roseM) ? (roseM * 100).toFixed(1) : "n/a"} cm), the same disagreement the report warns about. A flight arc built from either number would be a guess, not a target — that gap is a CAMERA problem (zoom, pan, feet cropping out), not a form problem. Reshoot per the report's filming note to unlock the flight comparison.`;
           curveDiag.reason += ` \u2014 flight arc withheld: the two height methods disagree`;
         } else {
           const iPk = raw.reduce((b, p, i) => p.y > raw[b].y ? i : b, 0);
           const backDown = raw.slice(iPk).find(p => p.y <= 0);
           const airMs = Math.min(1200, Math.max(80, Number.isFinite(backDown?.x) ? backDown.x
-            : Number.isFinite(rep.ev?.landT) ? (rep.ev.landT - best.t0) * 1000 : 450));
+            : Number.isFinite(landT) ? (landT - best.t0) * 1000 * kT : 450));
           const jumpCm = Math.max(3, Math.min(90, raw[iPk].y));
-          ideal = idealHeightTemplate(dip, airMs, land, jumpCm);
-          if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
+          ideal = idealHeightTemplate(dip, airMs, land, jumpCm, winLo, winHi);
+          if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; break; }
           capText = `${capHead}, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. ${capTail} Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc is a slow first step off the ground; and after touchdown the hips should sink deeper than the countermovement dip — a landing that slams far past the dashed line, or stays down, is the fault, not the depth itself.`;
         }
       }
@@ -2474,19 +2654,87 @@ function movementCurve(rep) {
         series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you, maxGap: brGap }],
         legend: [{ label: "ideal jump-squat force curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
       } : {
-        title: "Hip (centre-of-mass) height through the jump \u2014 you vs. ideal",
-        xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "hip height vs. quiet stance (cm, estimated)",
-        zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
+        title: "Hip (centre-of-mass) height through the " + (isChain ? "burpee " : "") + "jump \u2014 you vs. ideal",
+        xLabel: "ms before (\u2212) / after (+) takeoff",
+        yLabel: "hip height above the " + (isChain ? "standing" : "quiet-stance") + " line (cm, estimated)",
+        zeroLine: 0, xTicks: isChain ? null : [-600, -400, -200, 0, 200, 400, 600],
         series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal },
                  ...(ideal2 ? [{ color: "#94a3b8", dash: [14, 10], pts: ideal2 }] : []),
                  { color: "#2563eb", pts: you, maxGap: brGap }],
-        legend: [{ label: "ideal jump-squat height curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
+        legend: [{ label: isChain ? "ideal burpee-jump curve" : "ideal jump-squat height curve", color: "#94a3b8" },
+                 { label: "you (estimated)", color: "#2563eb" }]
       });
-      return c && { url: c.toDataURL("image/png"), cap: capText };
+      jumpFig = c && { url: c.toDataURL("image/png"), cap: capText };
+      break;
+      } while (0);
+
+      /* ── the burpee's own second figure: the whole chain, every link at once ──
+         The graph above zooms into ONE jump. This one is the whole clip, split by
+         phase, because what tells a good burpee from a tired one is what happens
+         CHAIN TO CHAIN: does the chest still reach the floor, does the bottom stay at
+         the height it was, does the jump still happen at all. Hip height is referenced
+         to the detected floor line and zeroed at the level the athlete HOLDS standing
+         (the paper's body-centre signal), and the depth reference is her OWN median
+         plank level: one camera with nothing of known size in shot cannot honestly
+         promise a depth in centimetres, so this graph compares the athlete to herself. */
+      let cChain = null, capChain = "";
+      if (isChain) {
+        const g2 = rep.geom || {};
+        if (Array.isArray(g2.hipHm) && g2.hipHm.length === samples.length && Number.isFinite(g2.base)) {
+          const downP = [], floorP = [], airP = [];
+          for (let i = 0; i < samples.length; i++) {
+            if (!Number.isFinite(g2.hipHm[i])) continue;
+            const p = { x: samples[i].t * kT, y: (g2.hipHm[i] - g2.base) * 100 };
+            (g2.nearAir && g2.nearAir[i] ? airP : g2.floorMask && g2.floorMask[i] ? floorP : downP).push(p);
+          }
+          const dts2 = [];
+          for (let i = 1; i < samples.length; i++) if (samples[i].t > samples[i - 1].t) dts2.push(samples[i].t - samples[i - 1].t);
+          const gap2 = Math.max(0.05, (dts2.length ? medArr(dts2) : 0.05) * kT * 3);
+          const lvls = floorP.map(p => p.y).sort((a, b) => a - b);
+          const plankY = lvls.length >= 4 ? lvls[lvls.length >> 1] : NaN;
+          /* Never let the axis zoom in on a flat trace: a push-up keeps the HIPS almost
+             still (that is what a plank IS — the shoulders travel, the hips do not), so
+             auto-scaling a 2 cm wobble to fill the frame would draw a mountain where the
+             athlete held a line. Two decimetres of visible range is the minimum. */
+          const ysAll = [...downP, ...floorP, ...airP].map(p => p.y).concat(Number.isFinite(plankY) ? [plankY] : []);
+          let yLo = Math.min(0, ...ysAll), yHi = Math.max(0, ...ysAll);
+          if (yHi - yLo < 20) { const midY = (yHi + yLo) / 2; yLo = midY - 10; yHi = midY + 10; }
+          const nAll = downP.length + floorP.length + airP.length;
+          if (nAll >= 12) {
+            const tA2 = samples[0].t * kT, tB2 = samples[samples.length - 1].t * kT;
+            cChain = chartCanvas({
+              title: "The whole burpee chain \u2014 hip height by phase",
+              xLabel: "clip time (s)", yLabel: "hip height vs. standing line (cm, estimated)",
+              yMin: yLo - 4, yMax: yHi + 4,
+              zeroLine: 0,
+              series: [
+                ...(Number.isFinite(plankY) ? [{ color: "#b45309", dash: [14, 10], pts: [{ x: tA2, y: plankY }, { x: tB2, y: plankY }] }] : []),
+                { color: "#2563eb", pts: downP, maxGap: gap2 },
+                ...(floorP.length >= 2 ? [{ color: "#d97706", pts: floorP, maxGap: gap2 }] : []),
+                ...(airP.length >= 2 ? [{ color: "#16a34a", dash: [3, 6], pts: airP, maxGap: gap2 }] : [])
+              ],
+              legend: [
+                ...(Number.isFinite(plankY) ? [{ label: "your plank level", color: "#b45309" }] : []),
+                { label: "feet down", color: "#2563eb" },
+                ...(floorP.length >= 2 ? [{ label: "on the floor", color: "#d97706" }] : []),
+                ...(airP.length >= 2 ? [{ label: "airborne", color: "#16a34a" }] : [])
+              ]
+            });
+            capChain = "Every frame in the clip, coloured by phase: blue is feet down (standing or recovering), amber is the FLOOR phase (the plank, and the push-up inside it), green is airborne (the jump). The dashed grey line at 0 is the hip height you HOLD standing between chains; the dashed brown line is your own MEDIAN plank level, the honest depth reference for one camera, which cannot promise centimetres without something of known size in shot. Read it chain by chain: the amber dips should all reach about the same level, because a bottom that climbs higher as the clip goes on is the push-up fading, not a shorter athlete. Every amber dip should be followed by a green spike: a dip with no spike after it is a burpee that stopped being a burpee. And the blue should come back up to the zero line between chains. The one jump this camera can measure to the centimetre is the graph above.";
+          }
+        }
+      }
+      if (!isChain || !cChain) return jumpFig;
+      const chainUrl = cChain.toDataURL("image/png");
+      if (!jumpFig) { curveDiag.reason = "rendered (whole-chain phase trace; the jumps themselves were not measurable)"; return { url: chainUrl, cap: capChain }; }
+      curveDiag.reason += " + whole-chain trace";
+      return { ...jumpFig, url2: chainUrl, cap2: capChain };
     }
 
-    /* ── squat & push-up: the depth-defining joint angle vs. an ideal rep ── */
-    const isPush = mode.startsWith("push") || mode.startsWith("burpee");
+    /* ── squat & push-up: the depth-defining joint angle vs. an ideal rep ──
+       (Burpees used to land here and get an elbow-angle wave; they now draw their own
+       two figures above — the jump they finish with, and the whole chain.) */
+    const isPush = mode.startsWith("push");
     if (isPush || mode.startsWith("squat") || mode.startsWith("bodyweight")) {
       const ch = isPush ? [[11, 13, 15], [12, 14, 16]] : [[23, 25, 27], [24, 26, 28]];
       const tArr = [], aArr = [];
@@ -2564,26 +2812,8 @@ function movementCurve(rep) {
              blue wave then floats above the ideal; a single pose spike must not
              set the line either, hence modal band over the max. Feet-off-floor
              frames are excluded, or a jump in the clip would become "standing". */
-          const grounded = [];
-          for (let i = 0; i < samples.length; i++)
-            if (Number.isFinite(gm.hipHm[i]) && !(gm.nearAir && gm.nearAir[i])) grounded.push(gm.hipHm[i]);
-          let standLine = gm.base, standHow = "depth-metric baseline (fallback)";
-          if (grounded.length >= 8) {
-            const srt = [...grounded].sort((a, b) => a - b);
-            const top = srt[Math.min(srt.length - 1, Math.floor(srt.length * 0.98))];
-            const band = grounded.filter(v => v >= top - 0.10);
-            const bins = new Map();
-            for (const v of band) {
-              const b = Math.floor((v - top) / 0.02);
-              bins.set(b, (bins.get(b) || 0) + 1);
-            }
-            let bestB = null, bestN = 0;
-            for (const [b, n] of bins) if (n > bestN) { bestN = n; bestB = b; }
-            if (bestB !== null && bestN >= 3) {
-              standLine = band.reduce((s, v) => (Math.floor((v - top) / 0.02) === bestB ? s + v : s), 0) / bestN;
-              standHow = `full-extension line (${bestN} frames held within 2 cm of it)`;
-            }
-          }
+          const st = standLineOf(gm.hipHm, gm.nearAir, gm.base);
+          const standLine = st.line, standHow = st.how;
           /* Grounded frames are the squat trace; airborne ones are drawn apart
              so a jump inside a squat clip stays visible without dragging the
              squat waves flat or pretending to be a rep. */

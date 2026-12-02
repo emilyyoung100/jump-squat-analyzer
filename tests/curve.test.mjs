@@ -36,9 +36,10 @@ const body = [
   grab("function idealForceTemplate()"),
   grab("function idealHeightTemplate("),
   grab("function idealDepthWaveTemplate("),
-  "return { angDeg, jumpCmFromAir, clipWindow, idealForceTemplate, idealHeightTemplate, idealDepthWaveTemplate };"
+  grab("function standLineOf"),
+  "return { angDeg, jumpCmFromAir, clipWindow, idealForceTemplate, idealHeightTemplate, idealDepthWaveTemplate, standLineOf };"
 ].join("\n");
-const { angDeg, jumpCmFromAir, clipWindow, idealForceTemplate, idealHeightTemplate, idealDepthWaveTemplate } = new Function(body)();
+const { angDeg, jumpCmFromAir, clipWindow, idealForceTemplate, idealHeightTemplate, idealDepthWaveTemplate, standLineOf } = new Function(body)();
 
 let failed = 0;
 const ok = (name, cond, extra = "") => {
@@ -161,6 +162,54 @@ ok("angDeg: never returns NaN on a collapsed (zero-length) segment",
   Number.isFinite(angDeg(P(1, 1), P(1, 1), P(2, 2))));
 ok("angDeg: independent of which side is passed first",
   Math.abs(angDeg(P(0, 0), P(1, 0), P(1, 1)) - angDeg(P(1, 1), P(1, 0), P(0, 0))) < 0.01);
+
+/* ── the ideal height template on a NARROW window ──────────────────────────
+   A burpee's jump is born out of the plank, so its graph cannot always show
+   650 ms of countermovement: the template has to survive a late window start
+   without inventing a dip that the film never showed. */
+{
+  const narrow = idealHeightTemplate(25, 500, 30, 30, -300, 650);
+  ok("narrow window: the whole trace stays inside it", narrow.every(p => p.x >= -300 && p.x <= 650));
+  ok("narrow window: still reaches the prescribed depth before takeoff",
+    Math.abs(Math.min(...narrow.filter(p => p.x < 0).map(p => p.y)) + 25) < 0.01,
+    `trough ${Math.min(...narrow.filter(p => p.x < 0).map(p => p.y)).toFixed(1)} cm vs ideal 25 cm`);
+  ok("narrow window: starts on the standing line, not mid-dip", narrow[0].y === 0,
+    `first point ${narrow[0].x} ms at ${narrow[0].y} cm`);
+  ok("narrow window: a clipped right edge does not invent a landing",
+    idealHeightTemplate(25, 900, 30, 40, -650, 400).every(p => p.x <= 400));
+  ok("default window unchanged: 650 ms either side (the jump-squat graph is untouched)",
+    idealHeightTemplate(25, 500).at(0).x === -650 && idealHeightTemplate(25, 1400).at(-1).x === 650);
+}
+
+/* ── standLineOf: the full-extension line both body-centre graphs zero on ── */
+{
+  const jit = (n, base, amp) => Array.from({ length: n }, (_, i) => base + Math.sin(i * 2.7) * amp);
+  const stand = jit(60, 0.95, 0.003), dip = jit(30, 0.70, 0.003), fly = jit(6, 1.25, 0.002);
+  const vals = [], mask = [];
+  const put = (arr, air) => { for (const v of arr) { vals.push(v); mask.push(!!air); } };
+  put(stand.slice(0, 20), false); put(dip, false); put(stand.slice(20, 40), false);
+  put(fly, true); put(stand.slice(40), false);
+
+  const held = standLineOf(vals, mask, 0);
+  ok("stand line: finds the level the athlete HOLDS, not the deepest or the highest",
+    Math.abs(held.line - 0.95) < 0.02, `line ${(held.line * 100).toFixed(1)} cm vs held 95.0 cm`);
+  ok("stand line: says how many frames back that up",
+    held.frames >= 20 && /full-extension line/.test(held.how), held.how);
+  const unmasked = standLineOf(vals, null, 0);
+  ok("stand line: airborne frames are excluded, or a jump becomes 'standing'",
+    unmasked.line > 1.0 && held.line < 1.0,
+    `flight counted ${(unmasked.line * 100).toFixed(1)} cm, excluded ${(held.line * 100).toFixed(1)} cm`);
+  const tooFew = standLineOf([0.9, 0.8, 0.7, 0.6, 0.5], null, 0.42);
+  ok("stand line: too few grounded frames falls back instead of inventing a line",
+    tooFew.line === 0.42 && /too few/.test(tooFew.how), tooFew.how);
+  const spread = Array.from({ length: 20 }, (_, i) => 1.6 - i * 0.042);
+  const noBand = standLineOf(spread, null, 0.33);
+  ok("stand line: a trace that never HOLDS a level falls back rather than pick a spike",
+    noBand.line === 0.33 && /no held/.test(noBand.how), noBand.how);
+  const nans = [NaN, ...stand, NaN, ...dip, NaN];
+  ok("stand line: frames with the joint off screen (NaN) are ignored, not read as zero",
+    Math.abs(standLineOf(nans, nans.map(() => false), 0).line - 0.95) < 0.02);
+}
 
 console.log(failed ? `\n${failed} curve check(s) FAILED` : "\nall curve checks passed");
 process.exit(failed ? 1 : 0);
