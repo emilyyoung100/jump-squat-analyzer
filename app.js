@@ -2242,18 +2242,22 @@ function hipKinematics(kT) {
   }
   const aAbs = a.filter(Number.isFinite).map(Math.abs).sort((x, z) => x - z);
   const medA = aAbs.length ? aAbs[aAbs.length >> 1] : NaN;
-  curveDiag.hip = { frames: seen.length, baseCm: +(base * 100).toFixed(1), medAbsA: +medA.toFixed(1),
+  const fps = 1 / (dt * kT);
+  curveDiag.hip = { frames: seen.length, fps: +fps.toFixed(1), baseCm: +(base * 100).toFixed(1), medAbsA: +medA.toFixed(1),
     p90AbsA: aAbs.length ? +aAbs[Math.floor(aAbs.length * 0.9)].toFixed(1) : null };
-  return { t, ys, a, base, medAbsA: medA, aFrames: aAbs.length };
+  return { t, ys, a, base, medAbsA: medA, aFrames: aAbs.length, fps };
 }
 /* Estimated vertical ground reaction force: F ≈ m·(a + g), reported as % BW
-   (mass cancels, which is also why no bodyweight is needed to draw it). */
+   (mass cancels, which is also why no bodyweight is needed to draw it).
+   Gated hard: a second derivative of ~20 fps pose landmarks is mostly noise, so
+   this view only appears on footage fast and steady enough to carry it. */
 function hipForceTrace(kT) {
   const k = hipKinematics(kT);
   if (!k) return null;
   if (k.aFrames < 30) { curveDiag.reason = `force: only ${k.aFrames} frames support a second derivative (need 30)`; return null; }
-  if (k.medAbsA > 60) { curveDiag.reason = `force: hip acceleration median ${k.medAbsA.toFixed(0)} m/s² is pose jitter, not jumping (need <60)`; return null; }
-  curveDiag.force = { frames: k.aFrames, medAbsA: +k.medAbsA.toFixed(1) };
+  if (k.fps < 30) { curveDiag.reason = `force: ${k.fps.toFixed(0)} fps is too sparse to differentiate twice (need >=30)`; return null; }
+  if (k.medAbsA > 4) { curveDiag.reason = `force: hip acceleration median ${k.medAbsA.toFixed(1)} m/s² is pose jitter, not jumping (need <=4)`; return null; }
+  curveDiag.force = { frames: k.aFrames, medAbsA: +k.medAbsA.toFixed(1), fps: +k.fps.toFixed(1) };
   return { t: k.t, a: k.a };
 }
 /* ── Ideal rep templates for the jump graph, aligned on takeoff at 0 ms.
@@ -2331,10 +2335,13 @@ function movementCurve(rep) {
         return pts;
       };
       let you = [], ideal = [], asForce = false;
-      if (k.aFrames >= 30 && k.medAbsA <= 60) {                  // force view, if trustworthy
+      /* Force needs a second derivative, which only survives on fast, steady
+         footage; otherwise the centre-of-mass height curve says the same
+         coaching story from data the video can actually carry. */
+      if (k.fps >= 30 && k.aFrames >= 30 && k.medAbsA <= 4) {
         const raw = inWindow(k.a).map(p => ({ x: p.x, y: (p.y + 9.81) / 9.81 * 100 }))
           .filter(p => p.y > -60 && p.y < 900);
-        if (raw.length >= 12) {
+        if (raw.length >= 18) {
           you = raw; asForce = true;
           ideal = idealForceTemplate();
         }
@@ -2345,10 +2352,13 @@ function movementCurve(rep) {
       } else {                                    // hip-height view of the same rep
         const raw = inWindow(k.ys).map(p => ({ x: p.x, y: (p.y - k.base) * 100 }));
         if (raw.length < 12) {
-          curveDiag.reason = `jump curve: force view too noisy (median hip acceleration ${Number(k.medAbsA).toFixed(0)} m/s\u00b2) and only ${raw.length} usable hip-height frames around takeoff (need 12)`;
+          curveDiag.reason = `jump curve: only ${raw.length} usable hip-height frames around takeoff (need 12)`;
           return null;
         }
         you = raw;
+        curveDiag.forceSkipped = k.fps < 30 ? `only ${k.fps.toFixed(0)} fps`
+          : k.medAbsA > 4 ? `median hip acceleration ${k.medAbsA.toFixed(1)} m/s\u00b2`
+          : "too few frames near takeoff";
         /* Ideal centre-of-mass rep: a full countermovement, a clean parabolic
            flight, an absorbed landing. Depth is scaled by stature (15% of
            height, clamped to a human 12–40 cm), flight by measured air time. */
