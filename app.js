@@ -1243,7 +1243,8 @@ function analyzeJump(samples, cfg) {
      uses, or the picture and the numbers disagree: hipHm is hip height above
      the detected floor line (so a panning camera can't tilt it) and base is the
      quiet-stance median the depth and rise metrics are measured from. */
-  rep.geom = { hipHm, base, ppm, floorY, apexIdx: apex, quietFrames: stand.length };
+  rep.geom = { hipHm, base, ppm, floorY, apexIdx: apex, quietFrames: stand.length,
+    flightValid, agrees, hipRise, hFromFlight };
   /* Task 5 — event times so each cue can link to the frame it is about. */
   const ev = rep.ev = { crouchT: samples[crouch].t, takeoffT: tTakeoff, landT: tLand, apexT: samples[apex].t };
   if (!heightTrusted) {
@@ -2386,6 +2387,10 @@ function movementCurve(rep) {
         const land = dip * 0.55;
         ideal = idealHeightTemplate(dip, airMs, land, jumpCm);
         if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
+        /* If the analyzer's two height methods disagree, the blue arc (raw hip
+           trace) and the dashed arc (flight-timed parabola) cannot line up. Say
+           which one is lying rather than let the picture look like bad form. */
+        if (gm && gm.flightValid === false) capText += ` Note before the technique verdict: this clip's flight timing and hip rise disagree (flight time implies ${(gm.hFromFlight * 100).toFixed(1)} cm, hips rose ${(gm.hipRise * 100).toFixed(1)} cm), which is the same disagreement the report warns about — the dashed flight arc is drawn from flight time, the blue one is the raw hip trace. That gap is a CAMERA problem (zoom, pan, or feet cropping out), not a form problem; judge the countermovement dip and the landing, and reshoot per the report's filming note.`;
         capText = `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc, or hips sinking deep after touchdown, is the landing giving back what the takeoff earned. How HIGH you jump is what the score judges; this graph is about how you get there.`;
       }
       curveDiag.jumpView = asForce ? "force" : "hip height";
