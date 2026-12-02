@@ -29,7 +29,7 @@ const LM = {
 };
 const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|PUSHUP_BOTTOM_DEG|MAX_SAMPLES|MAX_CLIP)\b/;
 const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)",
-             "function findWindow(sims, mode, dur)"];
+             "function shoulderDips(shY, dt)", "function findWindow(sims, mode, dur)"];
 const body = [
   ...src.split("\n").filter(l => CONSTANTS.test(l)),
   ...FNS.map(grab),
@@ -138,11 +138,50 @@ for (let t = 0; t <= 12; t += 1 / 12) {
 }
 console.log("9 blind wrists    ->", win(pushBlind, "pushup", 12), "| no arm fold readable at all");
 
+/* 10 — ONE slow-tempo rep on a 10 s clip: the arm starts folding at 1.5 s, is at the bottom
+        at 4.0 s and is straight again at 6.5 s, which is a coached tempo (down 2.5 s, up
+        2.5 s). Marking the window by the low frames alone trimmed this to 3.4–4.6 s: inside
+        that fragment the arm never looks like it folded, and a real clip was reported as an
+        unreadable recording. The window is the rep, so it has to reach both tops. */
+const slowRep = [];
+for (let t = 0; t <= 10; t += 1 / 13) {
+  let el = 178;
+  if (t > 1.5 && t < 6.5) el = 178 - 118 * Math.sin((t - 1.5) / 5 * Math.PI) ** 2;
+  slowRep.push(S(t, { hipY: HIP, ankleY: ANK, elbow: el }));
+}
+console.log("10 one slow rep   ->", win(slowRep, "pushup", 10), "| folds 1.5–6.5 s, bottom at 4.0 s");
+
+/* 11 — the same slow set with unreadable hands (case 9's weakness at a slow tempo): the
+        window has to come from the shoulder's travel AND reach the tops of each dip. */
+const slowBlind = [];
+for (let t = 0; t <= 16; t += 1 / 13) {
+  let dip = 0;
+  for (const c of [6.0, 11.0]) if (Math.abs(t - c) < 2.6) dip = 22 * Math.cos((t - c) / 2.6 * Math.PI / 2) ** 2;
+  const f = S(t, { hipY: HIP + dip, ankleY: ANK + dip, elbow: 178 });
+  for (const k of [LM.L_ELB, LM.R_ELB, LM.L_WRI, LM.R_WRI]) f.pts[k] = { ...f.pts[k], v: 0 };
+  slowBlind.push(f);
+}
+console.log("11 slow, blind    ->", win(slowBlind, "pushup", 16), "| shoulder dips centred 6.0 / 11.0 s");
+
+/* 12 — the same single slow rep, but landmark jitter wobbling the elbow across the 110° line
+        while it is down there. The raw low-frame count called that "3 arm-folds found" on a
+        clip with one rep in it, which is a number the user cannot check against the video. */
+const wobFold = [];
+for (let t = 0; t <= 10; t += 1 / 13) {
+  let el = 178;
+  if (t > 1.5 && t < 6.5) el = 178 - 118 * Math.sin((t - 1.5) / 5 * Math.PI) ** 2 + Math.sin(t * 47) * 9;
+  wobFold.push(S(t, { hipY: HIP, ankleY: ANK, elbow: Math.min(178, el) }));
+}
+console.log("12 wobbly fold    ->", win(wobFold, "pushup", 10), "| ONE slow rep, elbow jittered");
+
 /* ---- assertions: exit non-zero if any case regresses ---- */
 const res = {
   jump: findWindow(jump, "jump", 10),
   push: findWindow(push, "pushup", 12),
   blind: findWindow(pushBlind, "pushup", 12),
+  slow: findWindow(slowRep, "pushup", 10),
+  slowBlind: findWindow(slowBlind, "pushup", 16),
+  wobble: findWindow(wobFold, "pushup", 10),
   still: findWindow(still, "jump", 8),
   full: findWindow(full, "jump", 2.2),
   hop: findWindow(hop, "jump", 8),
@@ -154,6 +193,21 @@ const checks = [
   ["jump window cuts the walk-in",          !!res.jump && res.jump.from > 1.5],
   ["push-up window covers all three reps",  !!res.push && res.push.from <= 5.0 && res.push.to >= 7.4],
   ["push-up window survives unreadable hands", !!res.blind && res.blind.from <= 5.0 && res.blind.to >= 7.4],
+  ["slow rep: the window starts at the top the arm folded FROM", !!res.slow && res.slow.from <= 2.4],
+  ["slow rep: and ends at the top it returned to", !!res.slow && res.slow.to >= 6.0],
+  ["slow rep: it is the rep's length, not the 1.5 s the bottom alone needed",
+   !!res.slow && res.slow.to - res.slow.from >= 4],
+  ["slow rep, blind hands: the shoulder's own travel reaches both tops",
+   !!res.slowBlind && res.slowBlind.from <= 4.5 && res.slowBlind.to >= 12.5],
+  /* Reaching the top is one thing; dragging the whole standing lead-in along with it is
+     another. The reps here fold 4.65–7.75 s, so the window may keep a second either side of
+     that and no more. */
+  ["blind set: it stops at the top instead of walking off through the standing frames",
+   !!res.blind && res.blind.from >= 3.0 && res.blind.to <= 9.6],
+  /* The count in the status line ("Cut 1.5 s of dead time (N arm-folds found)") has to be a
+     number the viewer can check against the video: one long wobbly fold is one fold. */
+  ["wobbling inside one fold is not reported as three folds",
+   !!res.wobble && /^1 arm-fold/.test(res.wobble.how) && res.wobble.from <= 2.4 && res.wobble.to >= 6.0],
   ["a static clip is never trimmed",        res.still === null],
   ["a clip that is all rep is not trimmed", res.full === null],
   ["a 12 cm hop does not count as flight",  res.hop === null],

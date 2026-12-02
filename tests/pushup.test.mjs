@@ -39,7 +39,8 @@ const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_
 const oneLiner = re => { const m = src.match(re); if (!m) throw new Error("not found: " + re); return m[0]; };
 const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function perFrame(samples, fn)",
              "function bodyScale(samples, heightCm)",
-             "function ramp(x, pts)", "function findShoulderBottoms", "function dipProminences", "function roughBottoms",
+             "function ramp(x, pts)", "function findShoulderBottoms", "function shoulderDips",
+             "function dipProminences", "function roughBottoms",
              "function worstSide(geom)", "function worstLineChord(geom)",
              "function analyzePushUp(samples, cfg)",
              "function pushFeedback(m)", "function pushPerspective(reps, depth, cfg, variant,"];
@@ -338,6 +339,95 @@ check("measures: the shoulder really came down about a fifth of a body length",
   check("full pass, still body: the recording really is the suspect, and it says so",
     /skeleton the tracker could not follow/.test(msgFull) && /the file is the problem, not the athlete/.test(msgFull) &&
       !/only landmarked/.test(msgFull), msgFull.slice(0, 130));
+}
+
+/* ── a rep that takes its time ───────────────────────────────────────────────
+   Every clip above turns around in under a second, which is how the segmentation was
+   written and how the real footage arrived: a coached push-up goes DOWN over ~2.5 s and
+   UP over ~2.5 s. Measuring a dip against the highest shoulder within ±0.45 s of it read
+   that 197 px descent as 19 px, and a clean set on a real clip came back "No push-up reps
+   detected" while the elbows on the very same frames folded 58°. So dip depth is measured
+   from the top the body came down from, and these clips are what the fix is checked on. */
+{
+  function tempoClip({ reps = 1, down = 2.5, hold = 0.4, up = 2.5, rest = 0.6,
+                       rate = 13, driftPx = 0, opts = {} } = {}) {
+    const cyc = down + hold + up + rest, ss = u => u * u * (3 - 2 * u), out = [];
+    const span = reps * cyc;
+    for (let t = 0; t < span - 0.1; t += 1 / rate) {
+      const x = t % cyc;
+      const u = x < down ? ss(x / down) : x < down + hold ? 1
+        : x < down + hold + up ? 1 - ss((x - down - hold) / up) : 0;
+      const dy = driftPx * (t / span);                       // the whole body slides as she fatigues
+      out.push({ t, pts: pushPose(u, { ...opts, t }).map(q => ({ x: q.x, y: q.y + dy, v: q.v })) });
+    }
+    return out;
+  }
+  const threw2 = fn => { try { fn(); return ""; } catch (e) { return String(typeof e === "string" ? e : e.message); } };
+
+  const one = analyzePushUp(tempoClip({ reps: 1 }), CFG({}));
+  check("slow tempo: one rep down 2.5 s and back up 2.5 s is counted (Ethan's shape)",
+    one.geom.per.length === 1, JSON.stringify({ reps: one.geom.per.length, why: one.geom.per.map(r => r.why) }));
+  check("slow tempo: and it is ONE rep, not the descent chopped into pieces",
+    one.geom.per.length === 1 && one.geom.per.every(r => r.compliant),
+    JSON.stringify(one.geom.per.map(r => [r.elbow?.toFixed(0), r.topElbow?.toFixed(0), r.compliant])));
+
+  const three = analyzePushUp(tempoClip({ reps: 3 }), CFG({}));
+  check("slow tempo: three of them are counted as three", three.geom.per.length === 3, three.geom.per.length);
+  check("slow tempo: the depth is still the real descent (measured from the top, not from 0.45 s ago)",
+    three.geom.per.every(r => r.dropBody > 0.14 && r.dropBody < 0.28),
+    JSON.stringify(three.geom.per.map(r => +r.dropBody.toFixed(3))));
+  check("slow tempo: no rep is called a fault for being slow, and the score stands",
+    three.geom.per.every(r => r.compliant) && three.score >= 90,
+    JSON.stringify([three.score, three.subs?.Tempo ?? three.subs?.tempo]));
+  check("slow tempo: one rep has no period to time, so the row says n/a, not 0.00 s/rep",
+    one.metrics.some(m => m[0] === "Rep tempo" && m[1] === "n/a"),
+    JSON.stringify(one.metrics.filter(m => /tempo/i.test(String(m[0])))));
+
+  const slid = analyzePushUp(tempoClip({ reps: 3, driftPx: 0.15 * 140 }), CFG({}));
+  check("drift: sliding down 15% of a body length across the set neither adds nor loses a rep",
+    slid.geom.per.length === 3, slid.geom.per.length);
+
+  /* The other side of the same coin: depth credited from the LOWER of the two tops is the
+     smaller round trip, so a body that only slides down never registers a dip at all. Drift
+     cannot buy a rep, which is the property that makes the wider window safe to take. */
+  const slidOnly = Array.from({ length: 80 }, (_, i) => {
+    const t = i / 13, p = pushPose(0, { t });
+    const dy = 0.5 * 140 * (t / (80 / 13));
+    return { t, pts: p.map(q => ({ x: q.x, y: q.y + dy, v: q.v })) };
+  });
+  const msgSlide = threw2(() => analyzePushUp(slidOnly, CFG({})));
+  check("drift: a body that only slides down, and never comes back up, is not a set of reps",
+    /No push-up reps detected/.test(msgSlide) && !/skeleton the tracker could not follow/.test(msgSlide),
+    msgSlide.slice(0, 150));
+}
+
+/* ── when our own window is what cut the set ────────────────────────────────
+   Auto-trim keeps the part of the clip where it thinks the reps are. A narrow miss by that
+   window looks identical to an athlete who will not descend, and the old message sent people
+   off to re-film a clip that was already good. So a hard trim in the run data is disclosed. */
+{
+  const covRig2 = si => new Function("samplesInfo", '"use strict";\n' + grab("function passCoverage") + "\nreturn passCoverage;")(si);
+  const full = { scanned: 400, frames: 400, passFrom: 0, passTo: 30, passTarget: 30, budgetHit: false };
+  const still = Array.from({ length: 60 }, (_, i) => ({ t: i / 30, pts: pushPose(0, {}) }));
+  const threw3 = fn => { try { fn(); return ""; } catch (e) { return String(typeof e === "string" ? e : e.message); } };
+  /* Ethan's real numbers: a 7.8 s clip, landmarked all the way through, that auto-trim then
+     cut down to the bottom of one rep. */
+  const trimmed = { scanned: 104, frames: 104, passFrom: 0.03, passTo: 7.71, passTarget: 7.77, budgetMs: 45000,
+                    trim: { from: 3.3, to: 4.8, trimmed: 6.2, how: "1 arm-fold found", rate: 15 } };
+
+  check("coverage: a pass that reached the end is clean even when auto-trim cut hard afterwards",
+    covRig2(trimmed)() === null, covRig2(trimmed)());
+  const msgTrim = threw3(() => buildRig(trimmed).analyzePushUp(still, CFG({})));
+  check("auto-trim: the failure message owns the cut, with its numbers",
+    /Auto-trim kept only 3\.3/.test(msgTrim) && /cut 6\.2 s as dead time/.test(msgTrim),
+    msgTrim.slice(-240));
+  check("auto-trim: and it offers the switch to turn off, instead of a re-filming",
+    /Auto-trim dead time/.test(msgTrim) && /the window was wrong, not the filming/.test(msgTrim),
+    msgTrim.slice(-200));
+  const msgCut2 = threw3(() => buildRig({ scanned: 34, frames: 34, passFrom: 0.1, passTo: 1.6,
+                                          passTarget: 44, budgetHit: true }).analyzePushUp(still, CFG({})));
+  check("auto-trim: a pass that never reached the reps is still reported as that, not as a trim problem",
+    !/Auto-trim kept only/.test(msgCut2) && /only landmarked/.test(msgCut2), msgCut2.slice(0, 130));
 }
 
 console.log(failed ? `\n${failed} push-up check(s) FAILED` : "\nall push-up checks passed");

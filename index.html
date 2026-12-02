@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.8.3" />
+<link rel="stylesheet" href="style.css?v=0.8.6" />
 </head>
 <body>
 <header>
@@ -146,7 +146,8 @@
     <div class="run-row">
       <label class="fps"><input type="checkbox" id="trimChk" class="chk" checked> ✂ Auto-trim dead time</label>
       <label class="fps"><input type="checkbox" id="retrackChk" class="chk"> ↻ Re-track pose (fresh landmarking)</label>
-      <span class="fpsinfo">The app plays your clip once and tracks every frame, then scores only the rep it found — takeoff, or the push-up reps — plus ~1.2 s of standing before it and 0.6 s after, which is what the floor line, the standing baseline and the start of the countermovement are calibrated from. Playback then loops that window, so you are not watching dead air. Untick to score the whole file.</span>
+      <span class="fpsinfo">The app plays your clip once and tracks every frame, then scores only the part where the work is — the takeoff for jumps, whole reps for push-ups — plus a little of
+       what came before (0.6 s on push-ups, 1.2 s on the jump modes) and 0.6 s after, which is what the floor line, the standing baseline and the start of the countermovement are calibrated from. Playback then loops that window, so you are not watching dead air. Untick to score the whole file.</span>
     </div>
     <p class="note">⏱ Sampling works by <b>playing the clip forward</b> and reading the frames the decoder presents, so analysis takes about as long as the clip itself. It caps sampling at your file's <b>real</b> frame rate — a clip shot at 30 fps only contains 30 frames per second, so 120 fps can't invent detail the camera never recorded. For genuine 120 fps detail, shoot in your phone's <b>slow-motion (120 fps)</b> mode; the readout above confirms what it found.</p>
     <p id="statusMsg" class="note"></p>
@@ -239,8 +240,12 @@
       <b>Jump height comes from flight time</b> using projectile motion, <code>h = g·t²/8</code> — this is the same
       flight-time principle a Vertec or contact-mat uses, and it is independent of pixels-per-metre, which makes it
       the most trustworthy number here. Takeoff velocity is <code>v₀ = g·t/2</code>, and mean power is
-      <code>P = m·g·v₀</code> using your bodyweight <i>plus</i> the load you entered. Push-up reps are counted by
-      cycling the elbow angle through &lt;110° (bottom) and &gt;150° (top).</p>
+      <code>P = m·g·v₀</code> using your bodyweight <i>plus</i> the load you entered. Push-up reps are segmented on the
+       <b>shoulder's own down-and-up travel</b>: every dip is measured as the drop from the top the body came down
+       from, so a slow, controlled rep counts the same as a fast one, and a body that only drifts down without
+       coming back up earns nothing. Each rep is then judged against the rule printed beside the score (elbow under
+       105° at the bottom, back over 145° at the top, body line within ±14°); where the arm cannot be seen, those
+       two elbow rules are reported as <i>not applied</i> rather than judged on a guess.</p>
 
       <p><b>5. Sub-frame timing.</b> Takeoff and landing are <i>interpolated between</i> frames rather than snapped
       to them, so flight time is resolved to roughly a few milliseconds even on a 30 fps clip. Frame rate still
@@ -256,7 +261,8 @@
 
       <p><b>5b. Auto-trim (✂).</b> Most of a training clip is standing around, so the app plays the file
       once, tracks every frame it can, and then scores only the part where the rep actually is —
-      feet-off-floor runs for jumps, elbow minima for push-ups, joint motion energy as a fallback.
+      feet-off-floor runs for jumps, the push-up reps themselves for push-ups (each one from the top before it to
+       the top after it, which is why a slow set is not trimmed to its bottom), joint motion energy as a fallback.
       The window keeps 1.2 s of standing before the rep and 0.6 s after: those frames are what the floor
       line, the standing baseline and the start of the countermovement are calibrated from, so they are
       not dead time and are not cut away. The exact window used is shown in the results and the export,
@@ -305,6 +311,6 @@
   <span class="build">build v0.7 · named height methods A/B + agreement check · cue→frame evidence seeking · local session history · inputs lb &amp; ft/in · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.8.3"></script>
+<script type="module" src="app.js?v=0.8.6"></script>
 </body>
 </html>

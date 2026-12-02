@@ -8,7 +8,9 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.5 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.8.6 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+/* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
+   standing between a deploy and a browser running the previous release out of its cache. */
 
 /* ---------- landmark indices ---------- */
 const LM = {
@@ -573,23 +575,56 @@ function findWindow(sims, mode, dur) {
     const seenEl = rawEl.filter(Number.isFinite);
     const gapVal = seenEl.length ? med(seenEl) : NaN;      // NaN when NO arm is readable anywhere
     const el = smooth(rawEl.map(v => Number.isFinite(v) ? v : (Number.isFinite(gapVal) ? gapVal : 180)), 3);
+    /* Distinct folds, counted the way a coach counts them: the arm goes down past the bottom
+       line and comes back up past the gate before it can be counted again. Landmark jitter
+       crossing the 110° line while the arm is down there does not start a second fold, and
+       neither does a second wiggle inside the same descent — both of which the raw low-frame
+       count reported as "3 arm-folds found" on a clip with one rep in it, a number the viewer
+       could not check against their own video. */
     const lows = [];
-    for (let i = 1; i < n - 1; i++) if (el[i] < PUSHUP_BOTTOM_DEG && el[i] <= el[i - 1] && el[i] <= el[i + 1]) lows.push(i);
-    if (lows.length) { tA = times[lows[0]]; tB = times[lows.at(-1)]; how = `${lows.length} arm-fold${lows.length > 1 ? "s" : ""} found`; }
+    const straight = Math.max(PUSHUP_BOTTOM_DEG + 25, 140);   // where the arm reads as back out straight
+    let folded = false, deep = -1;
+    for (let i = 0; i < n; i++) {
+      if (!folded) { if (el[i] < PUSHUP_BOTTOM_DEG) { folded = true; deep = i; } }
+      else {
+        if (el[i] < el[deep]) deep = i;                      // keep this fold's deepest frame
+        if (el[i] >= straight) { lows.push(deep); folded = false; }
+      }
+    }
+    if (folded) lows.push(deep);                             // the clip ended mid-rep
+    /* The window is the REPS, not the instants at the bottom of them. Marking only the low
+       frames cut a slow-tempo set (down over 2.5 s, up over 2.5 s, which is what push-up
+       coaching asks for) to the bottom 1.5 s of one rep: inside that fragment the arm never
+       looks like it folded and the shoulder barely moves, and the report blamed the filming
+       for a window that was ours. So each end is extended out to where the arm is straight
+       again, which is where a rep begins and ends. */
+    if (lows.length) {
+      let a = lows[0], b = lows.at(-1);
+      while (a > 0 && el[a] < straight) a--;
+      while (b < n - 1 && el[b] < straight) b++;
+      tA = times[a]; tB = times[b]; how = `${lows.length} arm-fold${lows.length > 1 ? "s" : ""} found`;
+    }
     else {
       /* No readable fold anywhere: the shoulder's own travel, the signal the rating itself
-         places its reps on. Two clean down-and-back-up moves are enough to call a window. */
+         places its reps on. Two clean down-and-back-up moves are enough to call a window, and
+         "down and back up" is measured the way the rating measures it (shoulderDips: the drop
+         from the top the body came down from). The fixed ±0.4 s test this replaces could not
+         see a slow dip at all — its whole window is inside the dip — so a slow set with lost
+         wrists produced no window, fell through to the generic motion fallback, and was left
+         untrimmed or trimmed to the wrong thing. Using the same measure twice also means the
+         window and the reps can never disagree about what a rep is. */
       const shY = smooth(sims.map(s => mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]).y), 3);
-      const half = Math.max(3, Math.round(0.4 / Math.max(1e-3, (times[1] - times[0]) || 0.033)));
+      const dtS = (times[1] - times[0]) || 0.033;
       const thr = Math.max(4, 0.02 * bodyPx);
+      /* one entry per dip: a plateau or a shoulder held at the bottom scores as several
+         consecutive maxima, and counting those as reps would say "7 shoulder travels" for two */
       const dips = [];
-      for (let i = 1; i < n - 1; i++) {
-        if (!(shY[i] >= shY[i - 1] && shY[i] >= shY[i + 1])) continue;          // pixel y grows down
-        const a = Math.max(0, i - half), b = Math.min(n - 1, i + half);
-        if (shY[i] - Math.min(...shY.slice(a, b + 1)) < thr) continue;
-        dips.push(i);
+      for (const d of shoulderDips(shY, dtS))
+        if (d.prom >= thr && (!dips.length || d.i - dips.at(-1).i > Math.round(0.5 / dtS))) dips.push(d);
+      if (dips.length >= 2) {
+        tA = times[dips[0].from]; tB = times[dips.at(-1).to];
+        how = `${dips.length} shoulder travels found`;
       }
-      if (dips.length >= 2) { tA = times[dips[0]]; tB = times[dips.at(-1)]; how = `${dips.length} shoulder travels found`; }
     }
   } else if (mode === "squat") {
     /* A squat window is where the HIP DIPS, not where the feet leave the floor:
@@ -1958,6 +1993,22 @@ function analyzeBurpee(samples, cfg) {
 /* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
    Every number here is the paper's, and the rule is PRINTED next to the verdict: a
    pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
+
+/* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
+   Every number here is the paper's, and the rule is PRINTED next to the verdict: a
+   pass criterion nobody can read is administrator judgement, not a measurement. */
 /* topGate/bottomLimit = elbow angles · chordMax/sagMax/pikeMax/breakAllow = degrees ·
    motionPx/motionL/motionY = the descent/ascent onset threshold (px, body lengths, excursion) */
 const PUSH_RULE = { topGate: 145, bottomLimit: 105, chordMax: 16, sagMax: 14, pikeMax: 14, breakAllow: 10, motionPx: 6, motionL: 0.025, motionY: 0.18 };
@@ -2058,9 +2109,10 @@ function analyzePushUp(samples, cfg) {
   /* Δy in that threshold means HOW FAR A REP TRAVELS, not the range of the whole window:
      a set where the athlete drifts forward as she fatigues, or the camera angle shifts, has
      a wide window with ordinary reps inside it, and 18% of the window range would reject
-     every one of them. So Δy is the depth of the athlete's OWN typical dip. */
-  const halfWin = Math.max(3, Math.round(0.45 / Math.max(1e-3, dt)));
-  const dipPx = dipProminences(shY, halfWin);
+     every one of them. So Δy is the depth of the athlete's OWN typical dip, measured the same
+     way the reps below are — from the top each one was performed from, so the threshold and
+     the candidates are in the same units. */
+  const dipPx = dipProminences(shY, dt);
   const excursion = dipPx.length ? med(dipPx) : (Math.max(...shY) - Math.min(...shY));
   const motion = Math.max(PUSH_RULE.motionPx, PUSH_RULE.motionL * Lpx, PUSH_RULE.motionY * excursion);
   /* Is the arm measurable at all? Floor work hides the far arm behind the torso and snaps the
@@ -2089,10 +2141,21 @@ function analyzePushUp(samples, cfg) {
     const si = (typeof samplesInfo !== "undefined" && samplesInfo) ? samplesInfo : null;
     const covS = si && Number.isFinite(si.passTarget) && si.scanned ? (si.passTo - si.passFrom) : Infinity;
     const cutShort = Number.isFinite(covS) && covS < si.passTarget * 0.9;
-    if (travelL < 0.04)
-      throw cutShort
+    /* And a third cause that is ours, not the user's: the window. Auto-trim keeps the part of
+       the clip where it thought the reps were, so a narrow miss by the window finder looks
+       identical to a motionless athlete. When a hard trim is what produced this reading, the
+       message has to own the cut and offer the switch, or the user re-films a clip that was
+       already good. */
+    const tr = si && si.trim;
+    const cutHard = !!tr && Number.isFinite(si.passTarget) && tr.trimmed > si.passTarget * 0.4;
+    if (travelL < 0.04) {
+      let msg = cutShort
         ? `Nothing was measured because nothing was seen: this run only landmarked ${covS.toFixed(1)} s of a ${si.passTarget.toFixed(1)} s clip (${si.scanned} frames${si.budgetHit ? ", stopped by the pose pass's own time limit" : ", after which the decoder stopped cooperating"}), and inside that fragment the shoulders travel ${(travelL * 100).toFixed(1)}% of a body length. So this is not a shallow push-up, and not necessarily a bad recording either — the analysis never reached your reps. Lower the Sample rate (15 fps covers a long clip on any machine) or record 10–15 s of nothing but push-ups, then run it again; only if a pass over the WHOLE clip still shows this little shoulder travel is the file the problem.`
         : `The pose track barely moves in this clip — the shoulders travel ${(travelL * 100).toFixed(1)}% of a body length across the whole window, which is not a shallow push-up but a skeleton the tracker could not follow. Nothing can be scored from it, and the fix is the recording, not the form: fill the frame with the whole body, add light, hold the camera still, and press Convert if this is an iPhone .MOV. Run the same clip on the Burpee tab: if that also reads a still body, the file is the problem, not the athlete.`;
+      if (cutHard && !cutShort)
+        msg += ` One thing to check before re-filming, because this one may be ours: Auto-trim kept only ${tr.from.toFixed(1)}–${tr.to.toFixed(1)} s of this clip (${tr.how}) and cut ${tr.trimmed.toFixed(1)} s as dead time. Turn off "✂ Auto-trim dead time" and run it again — if the whole clip shows the descent, the window was wrong, not the filming.`;
+      throw msg;
+    }
     throw "No push-up reps detected — the shoulders never travelled down and back up by a measurable amount. Lower until the elbows pass 90°, keep the whole body in frame, and film from the side.";
   }
 
@@ -2200,7 +2263,12 @@ function analyzePushUp(samples, cfg) {
   const worstLine = Math.max(...geom.map(g => g.lineWorst));
   const excess = med(geom.map(g => Math.max(0, g.brk - PUSH_RULE.breakAllow)));
   const symmetry = med(geom.map(g => g.asym));
-  const tempo = med(geom.map(g => g.tempo).filter(Number.isFinite));
+  /* A set of ONE rep has no period to measure: there is no next top to time to. med() of an
+     empty list answers 0, and a report that prints "0.00 s/rep" about a rep it has just timed
+     at five seconds is a confident wrong number, so the empty case is left unset and the row
+     reads n/a. */
+  const tempoVals = geom.map(g => g.tempo).filter(Number.isFinite);
+  const tempo = tempoVals.length ? med(tempoVals) : NaN;
   /* Depth, lockout and arm symmetry are ELBOW measures, and when the elbow cannot be read
      they are not scored from a number that happens to be there. Depth then comes from the
      method's own second depth—the body's descent in body lengths—and lockout from how far
@@ -2329,17 +2397,57 @@ function analyzePushUp(samples, cfg) {
   return rep;
 }
 
-/* How deep each shoulder dip goes: for every local LOWEST shoulder (pixel y grows down),
-   the drop from the highest point around it. Used twice — once to learn how deep this
-   athlete's reps really are, once to decide whether a candidate dip is one of them. */
-function dipProminences(shY, half) {
-  const n = shY.length, out = [];
+/* Every shoulder dip the trace contains, and how deep each one REALLY is.
+
+   Depth is measured from the TOP the body came down from, not from the highest shoulder
+   within a fixed ±0.45 s. The fixed window only works when a rep turns around faster than
+   that, and a controlled tempo — down over 2.5 s, up over 2.5 s, which is what push-up
+   coaching actually asks for — never gets 0.45 s to turn in. On a real clip that read a
+   197 px descent as 19 px and reported "no push-up reps detected" to an athlete who had done
+   one clean rep; the trace, not the theory, is what sent this back to be redrawn.
+
+   So: from the bottom, walk each way until the shoulder starts coming DOWN again (that is the
+   next rep) or the walk runs out, and the dip is credited with the drop from the LOWER of the
+   two tops found that way — the smaller of the two round trips, never the bigger. That is also
+   what makes drift unable to buy a rep: an athlete who slides forward as she fatigues, or a
+   camera that sags, tilts the trace, and a tilted trace always leaves one side's top close to
+   the bottom it is being measured against, so a monotone slide credits ~0 px no matter how far
+   the body travelled. Only a body that really came down AND back up registers. */
+function shoulderDips(shY, dt) {
+  const n = shY.length;
+  const rMax = Math.max(10, Math.round(2.5 / Math.max(1e-3, dt)));   // the slowest rep worth finding
+  const hold = Math.max(2, Math.round(0.5 / Math.max(1e-3, dt)));    // this long at the top is the top
+  const rng = n ? Math.max(...shY) - Math.min(...shY) : 0;
+  const col = Math.max(0.5, 0.02 * rng);      // how far the shoulder has to come back down
+                                              // before the walk agrees the next rep has begun
+  const out = [];
   for (let i = 1; i < n - 1; i++) {
     if (!(shY[i] >= shY[i - 1] && shY[i] >= shY[i + 1])) continue;
-    const a = Math.max(0, i - half), b = Math.min(n - 1, i + half);
-    out.push(shY[i] - Math.min(...shY.slice(a, b + 1)));
+    /* Walk each way from the bottom. `*Min` is the top on that side (the highest shoulder
+       before the body came down here); `*Top` reaches a little further, to the last frame that
+       was still up there, because that is where the rep — and the arm's straight angle —
+       begins. The walk stops once the body has SAT there for half a second: without that it
+       runs the full 2.5 s across standing frames and the window keeps dead time it was meant
+       to cut. */
+    let lMin = shY[i], lTop = i, held = 0;
+    for (let j = i - 1, k = 0; j >= 0 && k < rMax; j--, k++) {
+      if (shY[j] < lMin) { lMin = shY[j]; lTop = j; held = 0; }
+      else if (shY[j] >= lMin + col) break;
+      else { lTop = j; if (++held > hold) break; }
+    }
+    let rMin = shY[i], rTop = i; held = 0;
+    for (let j = i + 1, k = 0; j < n && k < rMax; j++, k++) {
+      if (shY[j] < rMin) { rMin = shY[j]; rTop = j; held = 0; }
+      else if (shY[j] >= rMin + col) break;
+      else { rTop = j; if (++held > hold) break; }
+    }
+    out.push({ i, prom: shY[i] - Math.max(lMin, rMin), from: lTop, to: rTop });
   }
   return out;
+}
+/* The depths alone, for learning how deep THIS athlete's reps are */
+function dipProminences(shY, dt) {
+  return shoulderDips(shY, dt).map(d => d.prom);
 }
 /* Bottoms: the extrema of the smoothed shoulder height that are really reps. A candidate
    must clear the method's displacement threshold, so a plank hold or a walk across the mat
@@ -2353,17 +2461,17 @@ function findShoulderBottoms(shY, motion, dt, elbow, opts) {
   const flatAt = typeof opt.flatAt === "function" ? opt.flatAt : null;
   const n = shY.length, half = Math.max(3, Math.round(0.45 / Math.max(1e-3, dt)));
   const out = [];
-  for (let i = 1; i < n - 1; i++) {
-    if (!(shY[i] >= shY[i - 1] && shY[i] >= shY[i + 1])) continue;
-    const a = Math.max(0, i - half), c = Math.min(n - 1, i + half);
-    const high = Math.min(...shY.slice(a, c + 1));              // the top either side of it
-    if (shY[i] - high < motion) continue;                       // never really went down
-    const w = Math.max(2, Math.round(0.25 / Math.max(1e-3, dt)));
-    const fold = Math.max(...elbow.slice(Math.max(0, i - w), Math.min(n, i + w + 1))) -
-                 Math.min(...elbow.slice(Math.max(0, i - w), Math.min(n, i + w + 1)));
-    if (armReadable ? fold < 15 : !(flatAt ? flatAt(i) : true)) continue;
-    if (out.length && i - out.at(-1) < half) { if (shY[i] > shY[out.at(-1)]) out[out.length - 1] = i; continue; }
-    out.push(i);
+  for (const d of shoulderDips(shY, dt)) {
+    if (d.prom < motion) continue;                          // never really went down
+    /* Does an arm fold across the rep's OWN span — top, bottom, back to a top? The first
+       version looked 0.25 s either side of the bottom, and at a bottom the elbow is standing
+       still: a real 101° fold measured 4° there and the rep was thrown out. The fold belongs
+       to the whole rep, so it is measured over the whole rep. */
+    const span = elbow.slice(Math.max(0, d.from), Math.min(n, d.to + 1));
+    const fold = span.length ? Math.max(...span) - Math.min(...span) : 0;
+    if (armReadable ? fold < 15 : !(flatAt ? flatAt(d.i) : true)) continue;
+    if (out.length && d.i - out.at(-1) < half) { if (shY[d.i] > shY[out.at(-1)]) out[out.length - 1] = d.i; continue; }
+    out.push(d.i);
   }
   return out;
 }
