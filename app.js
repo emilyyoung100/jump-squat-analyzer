@@ -2192,11 +2192,15 @@ function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)),
    jitter), and a graph panel that vanishes with no explanation looks like a
    bug — so the reason is kept here and surfaced via window.JumpLab.curveDiag. */
 const curveDiag = { reason: "" };
-/* smoothed hip-midpoint vertical acceleration in g-space (jump force curve) */
-function hipForceTrace(kT) {
-  if (!samples.length || !lastCfg) { curveDiag.reason = "force: no samples/config yet"; return null; }
-  const G = 9.81, ppm = bodyScale(samples, lastCfg.heightCm);
-  if (!Number.isFinite(ppm) || ppm <= 0) { curveDiag.reason = `force: no usable body scale (ppm=${ppm})`; return null; }
+/* Smoothed hip-midpoint kinematics — one trace, two ways to read it. The hip
+   midpoint is a workable stand-in for the body's centre of mass, so the jump
+   graph can plot either its acceleration (→ estimated force) or its height
+   (→ the countermovement / flight / landing arc). Everything is derived from
+   pose landmarks, so both are estimates: shape first, numbers second. */
+function hipKinematics(kT) {
+  if (!samples.length || !lastCfg) { curveDiag.reason = "hip trace: no samples/config yet"; return null; }
+  const ppm = bodyScale(samples, lastCfg.heightCm);
+  if (!Number.isFinite(ppm) || ppm <= 0) { curveDiag.reason = `hip trace: no usable body scale (ppm=${ppm})`; return null; }
   const n = samples.length, t = samples.map(s => s.t), y = new Array(n);
   for (let i = 0; i < n; i++) {
     const p = samples[i].pts;
@@ -2205,7 +2209,7 @@ function hipForceTrace(kT) {
   const dts = [];
   for (let i = 1; i < n; i++) if (t[i] > t[i - 1]) dts.push(t[i] - t[i - 1]);
   const dt = medArr(dts) || 0.033;
-  const w = Math.max(2, Math.round(0.06 / (dt * kT)));
+  const w = Math.max(2, Math.round(0.06 / (dt * kT)));          // ~60 ms smoothing
   const ys = new Array(n).fill(NaN);
   for (let i = 0; i < n; i++) {
     let s = 0, c = 0;
@@ -2213,18 +2217,44 @@ function hipForceTrace(kT) {
       if (Number.isFinite(y[j])) { s += y[j]; c++; }
     if (c >= (w * 2 + 1) * 0.7) ys[i] = s / c;
   }
+  const seen = ys.filter(Number.isFinite);
+  if (seen.length < 12) { curveDiag.reason = `hip trace: only ${seen.length} frames with both hips visible (need 12)`; return null; }
+  /* Quiet-standing baseline = the hip height the athlete spends the MOST time
+     at (2 cm modal bin). Standing is the largest single band in a rep clip, and
+     unlike a percentile it doesn't drift when someone does deep reps. */
+  const lo = Math.min(...seen), hi = Math.max(...seen);
+  let base = medArr(seen);
+  if (hi - lo > 0.02) {
+    const bins = new Map();
+    for (const v of seen) {
+      const b = Math.floor((v - lo) / 0.02);
+      const e = bins.get(b) || { c: 0, s: 0 };
+      e.c++; e.s += v; bins.set(b, e);
+    }
+    let bestN = 0;
+    for (const e of bins.values()) if (e.c > bestN) { bestN = e.c; base = e.s / e.c; }
+  }
   const a = new Array(n).fill(NaN);
   for (let i = 1; i < n - 1; i++) {
     if (!Number.isFinite(ys[i - 1]) || !Number.isFinite(ys[i]) || !Number.isFinite(ys[i + 1])) continue;
     const d0 = Math.max(1e-4, (t[i] - t[i - 1]) * kT), d1 = Math.max(1e-4, (t[i + 1] - t[i]) * kT);
     a[i] = 2 * ((ys[i + 1] - ys[i]) / d1 - (ys[i] - ys[i - 1]) / d0) / (d0 + d1);
   }
-  const aAbs = a.filter(Number.isFinite).map(Math.abs);
-  const medA = medArr(aAbs);
-  if (aAbs.length < 30) { curveDiag.reason = `force: only ${aAbs.length} measurable frames of hip motion (need 30)`; return null; }
-  if (medA > 60) { curveDiag.reason = `force: hip acceleration median ${medA.toFixed(0)} m/s2 is pose jitter, not jumping (need <60)`; return null; }
-  curveDiag.force = { frames: aAbs.length, medAbsA: +medA.toFixed(1), p90AbsA: +aAbs.sort((x, z) => x - z)[Math.floor(aAbs.length * 0.9)].toFixed(1) };
-  return { t, a };
+  const aAbs = a.filter(Number.isFinite).map(Math.abs).sort((x, z) => x - z);
+  const medA = aAbs.length ? aAbs[aAbs.length >> 1] : NaN;
+  curveDiag.hip = { frames: seen.length, baseCm: +(base * 100).toFixed(1), medAbsA: +medA.toFixed(1),
+    p90AbsA: aAbs.length ? +aAbs[Math.floor(aAbs.length * 0.9)].toFixed(1) : null };
+  return { t, ys, a, base, medAbsA: medA, aFrames: aAbs.length };
+}
+/* Estimated vertical ground reaction force: F ≈ m·(a + g), reported as % BW
+   (mass cancels, which is also why no bodyweight is needed to draw it). */
+function hipForceTrace(kT) {
+  const k = hipKinematics(kT);
+  if (!k) return null;
+  if (k.aFrames < 30) { curveDiag.reason = `force: only ${k.aFrames} frames support a second derivative (need 30)`; return null; }
+  if (k.medAbsA > 60) { curveDiag.reason = `force: hip acceleration median ${k.medAbsA.toFixed(0)} m/s² is pose jitter, not jumping (need <60)`; return null; }
+  curveDiag.force = { frames: k.aFrames, medAbsA: +k.medAbsA.toFixed(1) };
+  return { t: k.t, a: k.a };
 }
 function movementCurve(rep) {
   try {
@@ -2233,41 +2263,108 @@ function movementCurve(rep) {
     const reps = (rep.reps || []).filter(r => Number.isFinite(+r.t));
     const kT = lastCfg.timeScale || 1;
 
-    /* ── jump squat: estimated vertical force vs. the textbook force trace ── */
+    /* ── jump squat: the countermovement curve, you vs. a textbook rep ──────
+       Two ways to draw the same event, best available first: the estimated
+       FORCE trace (needs a clean second derivative of hip position) or, when
+       the pose is too jittery for that, the hip-height / centre-of-mass trace,
+       which only needs smoothed position and still shows the three things a
+       coach reads — dip depth, flight arc, landing absorption. Both are
+       estimates: video pose is a noisy sensor, so the SHAPE is the message. */
     if (mode.startsWith("jump")) {
-      const ft = hipForceTrace(kT);
-      if (!ft) return null;
-      const tos = reps.slice(0, 4).map(r => +r.t);
-      if (!tos.length && Number.isFinite(rep.ev?.takeoffT)) tos.push(rep.ev.takeoffT);
-      if (!tos.length) { curveDiag.reason = "force: no takeoff time to align the curve to"; return null; }
-      const t0 = tos[0];
-      const you = [];
-      let inWindow = 0;
-      for (const [i, t] of ft.t.entries()) {
-        const ms = (t - t0) * 1000 * kT;
-        if (ms < -650 || ms > 650 || !Number.isFinite(ft.a[i])) continue;
-        inWindow++;
-        const f = (ft.a[i] + 9.81) / 9.81 * 100;
-        if (f < -60 || f > 900) continue;
-        you.push({ x: ms, y: f });
+      const k = hipKinematics(kT);
+      if (!k) return null;
+      /* Anchor on the jump that has footage on BOTH sides of takeoff: a flight
+         detected in the opening frames has no countermovement behind it, and
+         the countermovement is the half of the graph a coach actually reads. */
+      const cands = [];
+      const scored = reps.find(r => r.scored);
+      if (scored) cands.push(+scored.t);
+      if (Number.isFinite(rep.ev?.takeoffT)) cands.push(+rep.ev.takeoffT);
+      for (const r of reps) cands.push(+r.t);
+      let best = null;
+      for (const t0 of cands) {
+        if (!Number.isFinite(t0)) continue;
+        let pre = 0, post = 0;
+        for (let i = 0; i < k.t.length; i++) {
+          if (!Number.isFinite(k.ys[i])) continue;
+          const ms = (k.t[i] - t0) * 1000 * kT;
+          if (ms >= -650 && ms < 0) pre++;
+          else if (ms >= 0 && ms <= 650) post++;
+        }
+        const rank = Math.min(pre, post) * 3 + pre + post;      // want both sides, then density
+        if (!best || rank > best.rank) best = { t0, pre, post, rank };
       }
-      if (you.length < 12) {
-        curveDiag.reason = `force: only ${you.length} of ${inWindow} frames near takeoff stayed inside plausible force range (-60%…900% BW) — too noisy to plot honestly`;
+      if (!best || best.pre + best.post < 12) {
+        curveDiag.reason = `jump curve: no takeoff has enough frames around it (${best ? `${best.pre} before / ${best.post} after` : "none found"}, need 12)`;
         return null;
       }
-      /* ideal CMJ force template, %BW vs ms-to-takeoff: stance → unload dip →
-         countermovement → propulsive peak → flight zero → landing impact → settle */
-      const ideal = [[-600, 100], [-450, 55], [-300, 35], [-150, 120], [-60, 240], [-5, 130], [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
-        .map(([x, y]) => ({ x, y }));
-      const c = chartCanvas({
+      const inWindow = (val, lo = -650, hi = 650) => {
+        const pts = [];
+        for (let i = 0; i < k.t.length; i++) {
+          const ms = (k.t[i] - best.t0) * 1000 * kT;
+          if (ms < lo || ms > hi || !Number.isFinite(val[i])) continue;
+          pts.push({ x: ms, y: val[i] });
+        }
+        return pts;
+      };
+      let you = [], ideal = [], asForce = false;
+      if (k.aFrames >= 30 && k.medAbsA <= 60) {                  // force view, if trustworthy
+        const raw = inWindow(k.a).map(p => ({ x: p.x, y: (p.y + 9.81) / 9.81 * 100 }))
+          .filter(p => p.y > -60 && p.y < 900);
+        if (raw.length >= 12) {
+          you = raw; asForce = true;
+          /* %BW vs ms-to-takeoff: stance → countermovement UNLOAD dip → drive
+             peak just before takeoff → zero through flight → landing impact */
+          ideal = [[-600, 100], [-450, 55], [-300, 35], [-150, 120], [-60, 240], [-5, 130],
+                   [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
+            .map(([x, y]) => ({ x, y }));
+        }
+      }
+      let capText = "";
+      if (asForce) {
+        capText = "Grey dashed = the textbook jump-squat force trace: stance at 100%, the countermovement UNLOAD dip, a strong propulsive peak (250%+ BW) right before takeoff, ZERO through flight, then the landing impact. Blue = your estimated curve (hip centre-of-mass acceleration \u00d7 mass) \u2014 aligned to your takeoff. Video pose is not a force plate: read the SHAPE (dip depth, peak height, clean flight zero), not exact numbers.";
+      } else {                                    // hip-height view of the same rep
+        const raw = inWindow(k.ys).map(p => ({ x: p.x, y: (p.y - k.base) * 100 }));
+        if (raw.length < 12) {
+          curveDiag.reason = `jump curve: force view too noisy (median hip acceleration ${Number(k.medAbsA).toFixed(0)} m/s\u00b2) and only ${raw.length} usable hip-height frames around takeoff (need 12)`;
+          return null;
+        }
+        you = raw;
+        /* Ideal centre-of-mass rep, scaled by stature and THIS athlete's flight
+           time: a full countermovement, a clean parabolic flight, an absorbed
+           landing. Stature, not their own depth, so a shallow dip still looks
+           shallow next to it. */
+        const dip = Math.max(12, Math.min(40, (lastCfg.heightCm || 170) * 0.15));
+        const airMs = Number.isFinite(rep.ev?.landT) && Number.isFinite(rep.ev?.takeoffT)
+          ? Math.min(900, Math.max(80, (rep.ev.landT - rep.ev.takeoffT) * 1000)) : 450;
+        const jumpCm = Math.max(3, Math.min(80, 9.81 * (airMs / 1000) ** 2 / 8 * 100));
+        const land = dip * 0.55;
+        ideal = [[-650, 0], [-470, -dip * 0.3], [-300, -dip * 0.85], [-160, -dip], [-40, -dip * 0.55]]
+          .concat([0.15, 0.35, 0.5, 0.65, 0.85].map(u => ({ x: airMs * u, y: 4 * jumpCm * u * (1 - u) })))
+          .concat([[airMs, 0], [airMs + 110, -land * 0.6], [airMs + 200, -land],
+                   [airMs + 340, -land * 0.4], [airMs + 520, -4], [650, 0]])
+          .map(([x, y]) => ({ x, y }))
+          .filter(p => p.x >= -650 && p.x <= 650)
+          .sort((a, b) => a.x - b.x);
+        if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
+        capText = `Grey dashed = a textbook jump squat at your flight time: hips sink about ${dip.toFixed(0)} cm in the countermovement, a smooth parabolic flight arc peaking near ${jumpCm.toFixed(0)} cm, then the landing absorbed over another ${land.toFixed(0)} cm. Blue = your hip height (hip midpoint \u2248 centre of mass, estimated from pose). Read the SHAPE: how deep and how brisk the dip is, whether the flight arc is clean, and how far the hips sink after landing. The dashed curve is scaled by your height and air time, not by your depth \u2014 so a shallow countermovement shows up as a shallow blue wave.`;
+      }
+      curveDiag.jumpView = asForce ? "force" : "hip height";
+      curveDiag.reason = `rendered (${asForce ? "force" : "hip height"} view, ${you.length} frames, ${best.pre} before / ${best.post} after takeoff)`;
+      const c = chartCanvas(asForce ? {
         title: "Vertical force through the jump \u2014 you vs. ideal",
         xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "force, % of bodyweight (estimated)",
         yMin: -5, zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
         series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
         legend: [{ label: "ideal jump-squat force curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
+      } : {
+        title: "Hip (centre-of-mass) height through the jump \u2014 you vs. ideal",
+        xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "hip height vs. standing (cm, estimated)",
+        zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
+        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
+        legend: [{ label: "ideal jump-squat height curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
       });
-      return c && { url: c.toDataURL("image/png"),
-        cap: "Grey dashed = the textbook jump-squat force trace: stance at 100%, the countermovement UNLOAD dip, a strong propulsive peak (250%+ BW) right before takeoff, ZERO through flight, then the landing impact. Blue = your estimated curve (hip centre-of-mass acceleration \u00d7 mass) \u2014 aligned to your takeoff. Video pose is not a force plate: read the SHAPE (dip depth, peak height, clean flight zero), not exact numbers." };
+      return c && { url: c.toDataURL("image/png"), cap: capText };
     }
 
     /* ── squat & push-up: the depth-defining joint angle vs. an ideal rep ── */
@@ -2302,6 +2399,7 @@ function movementCurve(rep) {
         }
       }
       if (ideal.length < 4) { curveDiag.reason = `ideal template fell outside the clip window (rep spacing ${(2 * half).toFixed(2)} s)`; return null; }
+      curveDiag.reason = `rendered (${isPush ? "elbow" : "knee"} angle, ${you.length} frames, ${reps.length} reps detected, ideal period ${(2 * half).toFixed(2)} s)`;
       const c = chartCanvas({
         title: isPush ? "Elbow angle across the reps \u2014 you vs. ideal" : "Knee angle across the reps \u2014 you vs. ideal",
         xLabel: "time (s)", yLabel: isPush ? "elbow angle (\u00b0)" : "knee angle (\u00b0)",
@@ -3204,7 +3302,7 @@ initHeightSelects();
    render. Safe to ignore in normal use. */
 window.JumpLab = {
   version: APP_VERSION,
-  movementCurve, hipForceTrace, chartCanvas, bodyScale, curveDiag,
+  movementCurve, hipForceTrace, hipKinematics, chartCanvas, bodyScale, curveDiag,
   get samples() { return samples; },
   get lastCfg() { return lastCfg; },
   get report() { return lastReport; },
