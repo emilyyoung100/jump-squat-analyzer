@@ -2110,6 +2110,200 @@ $("clearHistBtn").onclick = () => {
   status("Session history cleared.");
 };
 
+/* ── Movement curve graphs: you vs. the ideal rep ─────────────────────────
+   Figure-style overlay for each mode, like the textbook plots: a dashed
+   IDEAL template (perfect rep shape at YOUR tempo, anchored to your own
+   rep timing) plus the measured trace. Jump squat uses the estimated
+   vertical force curve (COM acceleration: F ≈ m·(a+g)); squat and push-up
+   use the joint angle that defines depth. All estimates: pose video is a
+   noisy sensor — the SHAPE of the trace is the coaching signal. */
+const medArr = a => { const v = [...a].sort((x, y) => x - y); return v.length ? v[v.length >> 1] : NaN; };
+const angDeg = (a, b, c) => {   // angle at joint b, degrees, 0..180
+  const v1x = a.x - b.x, v1y = a.y - b.y, v2x = c.x - b.x, v2y = c.y - b.y;
+  const d = (v1x * v2x + v1y * v2y) / ((Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y)) || 1e-9);
+  return Math.acos(Math.max(-1, Math.min(1, d))) * 180 / Math.PI;
+};
+function ticksFor(lo, hi, want = 5) {
+  const span = hi - lo; if (!(span > 0)) return [lo];
+  const raw = span / want, mag = 10 ** Math.floor(Math.log10(raw)), n = raw / mag;
+  const step = (n >= 5 ? 10 : n >= 2 ? 5 : n >= 1 ? 2 : 1) * mag;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)), yFmt = v => String(Math.round(v)),
+                       series, legend, yMin, yMax, xTicks, yTicks, zeroLine }) {
+  const cw = 1000, chh = 580, L = 96, R = 30, T = legend ? 86 : 62, B = 92;
+  const c = document.createElement("canvas");
+  c.width = cw; c.height = chh;
+  const g = c.getContext("2d");
+  g.fillStyle = "#ffffff"; g.fillRect(0, 0, cw, chh);
+  const all = series.flatMap(s => s.pts).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (all.length < 2) return null;
+  let x0 = Math.min(...all.map(p => p.x)), x1 = Math.max(...all.map(p => p.x));
+  const ylo = Math.min(...all.map(p => p.y)), yhi = Math.max(...all.map(p => p.y));
+  const pad = (yhi - ylo) * 0.1 || 0.5;
+  let y0 = yMin ?? ylo - pad, y1 = yMax ?? yhi + pad;
+  if (x1 - x0 < 1e-9) { x0 -= 1; x1 += 1; } else { const p = (x1 - x0) * 0.05; x0 -= p; x1 += p; }
+  const X = v => L + (v - x0) / (x1 - x0) * (cw - L - R);
+  const Y = v => chh - B - (v - y0) / (y1 - y0) * (chh - T - B);
+  g.font = "600 24px system-ui, sans-serif"; g.fillStyle = "#0f172a"; g.textAlign = "left";
+  g.fillText(title, L - 6, 36);
+  g.lineWidth = 1; g.font = "20px system-ui, sans-serif";
+  for (const tv of (xTicks ?? ticksFor(x0, x1))) if (tv >= x0 && tv <= x1) {
+    g.strokeStyle = "#eef2f7"; g.beginPath(); g.moveTo(X(tv), T - 8); g.lineTo(X(tv), chh - B); g.stroke();
+    g.fillStyle = "#64748b"; g.textAlign = "center"; g.fillText(xFmt(tv), X(tv), chh - B + 26);
+  }
+  for (const tv of (yTicks ?? ticksFor(y0, y1))) if (tv >= y0 && tv <= y1) {
+    g.strokeStyle = "#eef2f7"; g.beginPath(); g.moveTo(L, Y(tv)); g.lineTo(cw - R, Y(tv)); g.stroke();
+    g.fillStyle = "#64748b"; g.textAlign = "right"; g.fillText(yFmt(tv), L - 10, Y(tv) + 7);
+  }
+  if (zeroLine != null && zeroLine > y0 && zeroLine < y1) {
+    g.strokeStyle = "#94a3b8"; g.setLineDash([6, 6]);
+    g.beginPath(); g.moveTo(L, Y(zeroLine)); g.lineTo(cw - R, Y(zeroLine)); g.stroke(); g.setLineDash([]);
+  }
+  g.strokeStyle = "#334155"; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(L, T - 8); g.lineTo(L, chh - B); g.lineTo(cw - R, chh - B); g.stroke();
+  g.fillStyle = "#334155"; g.font = "600 21px system-ui, sans-serif";
+  g.textAlign = "center"; g.fillText(xLabel, (L + cw - R) / 2, chh - 22);
+  g.save(); g.translate(30, (T + chh - B) / 2); g.rotate(-Math.PI / 2); g.fillText(yLabel, 0, 0); g.restore();
+  if (legend) {
+    let lx = L; g.font = "500 19px system-ui, sans-serif"; g.textAlign = "left";
+    for (const lg of legend) {
+      g.fillStyle = lg.color; g.beginPath(); g.arc(lx + 9, T - 26, 8, 0, 7); g.fill();
+      g.fillStyle = "#334155"; g.fillText(lg.label, lx + 24, T - 19);
+      lx += 34 + g.measureText(lg.label).width + 26;
+      if (lx > cw - 160) break;
+    }
+  }
+  for (const s of series) {
+    g.strokeStyle = s.color; g.fillStyle = s.color; g.lineWidth = s.dash ? 4 : 4.5;
+    if (s.dash) g.setLineDash(s.dash); else g.setLineDash([]);
+    g.beginPath();
+    s.pts.forEach((p, i) => i ? g.lineTo(X(p.x), Y(p.y)) : g.moveTo(X(p.x), Y(p.y)));
+    g.stroke();
+    g.setLineDash([]);
+    if (s.dots) for (const p of s.pts) { g.beginPath(); g.arc(X(p.x), Y(p.y), 5, 0, 7); g.fill(); }
+  }
+  return c;
+}
+/* smoothed hip-midpoint vertical acceleration in g-space (jump force curve) */
+function hipForceTrace(kT) {
+  const G = 9.81, ppm = bodyScale(samples, lastCfg.heightCm);
+  if (!Number.isFinite(ppm) || ppm <= 0) return null;
+  const n = samples.length, t = samples.map(s => s.t), y = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = samples[i].pts;
+    y[i] = p?.[23]?.v > 0.3 && p?.[24]?.v > 0.3 ? -(p[23].y + p[24].y) / 2 / ppm : NaN;
+  }
+  const dts = [];
+  for (let i = 1; i < n; i++) if (t[i] > t[i - 1]) dts.push(t[i] - t[i - 1]);
+  const dt = medArr(dts) || 0.033;
+  const w = Math.max(2, Math.round(0.06 / (dt * kT)));
+  const ys = new Array(n).fill(NaN);
+  for (let i = 0; i < n; i++) {
+    let s = 0, c = 0;
+    for (let j = Math.max(0, i - w); j <= Math.min(n - 1, i + w); j++)
+      if (Number.isFinite(y[j])) { s += y[j]; c++; }
+    if (c >= (w * 2 + 1) * 0.7) ys[i] = s / c;
+  }
+  const a = new Array(n).fill(NaN);
+  for (let i = 1; i < n - 1; i++) {
+    if (!Number.isFinite(ys[i - 1]) || !Number.isFinite(ys[i]) || !Number.isFinite(ys[i + 1])) continue;
+    const d0 = Math.max(1e-4, (t[i] - t[i - 1]) * kT), d1 = Math.max(1e-4, (t[i + 1] - t[i]) * kT);
+    a[i] = 2 * ((ys[i + 1] - ys[i]) / d1 - (ys[i] - ys[i - 1]) / d0) / (d0 + d1);
+  }
+  const aAbs = a.filter(Number.isFinite).map(Math.abs);
+  if (aAbs.length < 30 || medArr(aAbs) > 60) return null;   // pose jitter, not force
+  return { t, a };
+}
+function movementCurve(rep) {
+  try {
+    if (!samples.length || !lastCfg) return null;
+    const mode = (rep.mode || "").toLowerCase();
+    const reps = (rep.reps || []).filter(r => Number.isFinite(+r.t));
+    const kT = lastCfg.timeScale || 1;
+
+    /* ── jump squat: estimated vertical force vs. the textbook force trace ── */
+    if (mode.startsWith("jump")) {
+      const ft = hipForceTrace(kT);
+      if (!ft) return null;
+      const tos = reps.slice(0, 4).map(r => +r.t);
+      if (!tos.length && Number.isFinite(rep.ev?.takeoffT)) tos.push(rep.ev.takeoffT);
+      if (!tos.length) return null;
+      const t0 = tos[0];
+      const you = [];
+      for (const [i, t] of ft.t.entries()) {
+        const ms = (t - t0) * 1000 * kT;
+        if (ms < -650 || ms > 650 || !Number.isFinite(ft.a[i])) continue;
+        const f = (ft.a[i] + 9.81) / 9.81 * 100;
+        if (f < -60 || f > 900) continue;
+        you.push({ x: ms, y: f });
+      }
+      if (you.length < 12) return null;
+      /* ideal CMJ force template, %BW vs ms-to-takeoff: stance → unload dip →
+         countermovement → propulsive peak → flight zero → landing impact → settle */
+      const ideal = [[-600, 100], [-450, 55], [-300, 35], [-150, 120], [-60, 240], [-5, 130], [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
+        .map(([x, y]) => ({ x, y }));
+      const c = chartCanvas({
+        title: "Vertical force through the jump \u2014 you vs. ideal",
+        xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "force, % of bodyweight (estimated)",
+        yMin: -5, zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
+        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
+        legend: [{ label: "ideal jump-squat force curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
+      });
+      return c && { url: c.toDataURL("image/png"),
+        cap: "Grey dashed = the textbook jump-squat force trace: stance at 100%, the countermovement UNLOAD dip, a strong propulsive peak (250%+ BW) right before takeoff, ZERO through flight, then the landing impact. Blue = your estimated curve (hip centre-of-mass acceleration \u00d7 mass) \u2014 aligned to your takeoff. Video pose is not a force plate: read the SHAPE (dip depth, peak height, clean flight zero), not exact numbers." };
+    }
+
+    /* ── squat & push-up: the depth-defining joint angle vs. an ideal rep ── */
+    const isPush = mode.startsWith("push") || mode.startsWith("burpee");
+    if (isPush || mode.startsWith("squat") || mode.startsWith("bodyweight")) {
+      const ch = isPush ? [[11, 13, 15], [12, 14, 16]] : [[23, 25, 27], [24, 26, 28]];
+      const tArr = [], aArr = [];
+      for (const s of samples) {
+        const p = s.pts;
+        const vals = ch.map(([a, b, cc]) =>
+          p?.[a]?.v > 0.3 && p?.[b]?.v > 0.3 && p?.[cc]?.v > 0.3 ? angDeg(p[a], p[b], p[cc]) : NaN)
+          .filter(Number.isFinite);
+        if (vals.length) { tArr.push(s.t * kT); aArr.push(vals.reduce((x, y) => x + y, 0) / vals.length); }
+      }
+      if (aArr.length < 8) return null;
+      const you = tArr.map((t, i) => ({ x: t, y: aArr[i] }));
+      const bot = isPush ? 90 : 100, top = 180;
+      /* ideal template anchored on the scored (or first) rep: smooth down-up at YOUR tempo */
+      const anchor = reps.find(r => r.scored) || reps.find(r => r.compliant) || reps[0];
+      let half = 1.0;
+      if (reps.length >= 2) {
+        const gaps = reps.slice(1).map((r, i) => +r.t - +reps[i].t).filter(g => g > 0.2);
+        if (gaps.length) half = Math.max(0.3, medArr(gaps) * kT / 2);
+      }
+      const tA = anchor ? +anchor.t * kT : medArr(tArr);
+      const ideal = [];
+      for (const k of [-1, 0, 1]) {
+        const tc = tA + k * 2 * half;
+        for (const [f, y] of [[-1, top], [-0.5, (top + bot) / 2], [0, bot], [0.5, (top + bot) / 2], [1, top]]) {
+          const x = tc + f * half;
+          if (x >= tArr[0] && x <= tArr[tArr.length - 1]) ideal.push({ x, y });
+        }
+      }
+      if (ideal.length < 4) return null;
+      const c = chartCanvas({
+        title: isPush ? "Elbow angle across the reps \u2014 you vs. ideal" : "Knee angle across the reps \u2014 you vs. ideal",
+        xLabel: "time (s)", yLabel: isPush ? "elbow angle (\u00b0)" : "knee angle (\u00b0)",
+        yMin: 0, yMax: 200, yTicks: [0, 50, 100, 150, 200],
+        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
+        legend: [{ label: `ideal rep (bottom at ${bot}\u00b0)`, color: "#94a3b8" }, { label: "you (measured)", color: "#2563eb" }]
+      });
+      return c && { url: c.toDataURL("image/png"),
+        cap: isPush
+          ? "Grey dashed = the ideal push-up wave at YOUR tempo: full lockout at the top (180\u00b0), controlled down to 90\u00b0 elbow, a crisp pause-free reversal, full lockout again. Blue = your measured elbow angle each frame. Where your waves turn BEFORE reaching the dashed bottom, that rep came up short; flat tops mean the elbows never locked out."
+          : "Grey dashed = the ideal squat wave at YOUR tempo: from standing (180\u00b0 knee) down to thigh-parallel (\u2248100\u00b0) and back to full extension, same depth every rep. Blue = your measured knee angle. Waves that turn early = shallow reps; growing gaps between successive bottoms = depth fading with fatigue." };
+    }
+  } catch { /* a missing graph must never break the report */ }
+  return null;
+}
+
 function renderReport(rep) {
   $("results").classList.remove("hidden");
   $("scoreBig").textContent = rep.score;
@@ -2166,6 +2360,22 @@ function renderReport(rep) {
       `</div>`).join("");
     rt.querySelectorAll(".seekbtn").forEach(b => b.onclick = () => seekTo(+b.dataset.t));
   } else rp.classList.add("hidden");
+
+  /* Movement curve — one figure-style plot for this mode: the ideal rep shape
+     (dashed) overlaid on your measured trace. Skips itself silently when the
+     clip doesn't have enough clean data to draw honestly. */
+  {
+    const cp = $("curvePanel");
+    const cu = movementCurve(rep);
+    if (cu) {
+      cp.classList.remove("hidden");
+      $("curveWrap").innerHTML = `<img src="${cu.url}" alt="movement curve" style="width:100%;height:auto;border:1px solid #e2e8f0;border-radius:10px">`;
+      $("curveCap").textContent = cu.cap;
+    } else {
+      cp.classList.add("hidden");
+      $("curveWrap").innerHTML = "";
+    }
+  }
 
   /* Task 5 — one cue is the priority: the earliest breakdown. Cues that know
      their event frame get a ▶ button that pauses the video on that frame. */
