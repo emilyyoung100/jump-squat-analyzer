@@ -2426,24 +2426,38 @@ function movementCurve(rep) {
       if (aArr.length < 8) { curveDiag.reason = `${isPush ? "elbow" : "knee"} angle: only ${aArr.length} frames had the joint clearly visible (need 8)`; return null; }
       const you = tArr.map((t, i) => ({ x: t, y: aArr[i] }));
       const bot = isPush ? 90 : 100, top = 180;
-      /* ideal template anchored on the scored (or first) rep: smooth down-up at YOUR tempo */
+      /* Ideal rep anchored on her own bottom, at HER measured tempo: how long
+         the descent and the recovery actually took in the trace. Rep spacing is
+         only the fallback — most clips report one scored rep, and assuming a
+         2 s wave would misjudge a slow grinder and a fast bounce alike. */
       const anchor = reps.find(r => r.scored) || reps.find(r => r.compliant) || reps[0];
-      let half = 1.0;
-      if (reps.length >= 2) {
-        const gaps = reps.slice(1).map((r, i) => +r.t - +reps[i].t).filter(g => g > 0.2);
-        if (gaps.length) half = Math.max(0.3, medArr(gaps) * kT / 2);
-      }
       const tA = anchor ? +anchor.t * kT : medArr(tArr);
+      let iA = 0;
+      for (let i = 1; i < tArr.length; i++) if (Math.abs(tArr[i] - tA) < Math.abs(tArr[iA] - tA)) iA = i;
+      const topish = top - 15;                       // "back near lockout"
+      let iUp0 = iA; while (iUp0 > 0 && aArr[iUp0] < topish) iUp0--;
+      let iUp1 = iA; while (iUp1 < tArr.length - 1 && aArr[iUp1] < topish) iUp1++;
+      let halfDown = Math.max(0.25, Math.min(2, tArr[iA] - tArr[iUp0]));
+      let halfUp = Math.max(0.25, Math.min(2, tArr[iUp1] - tArr[iA]));
+      if (reps.length >= 2) {                        // many reps read the period directly
+        const gaps = reps.slice(1).map((r, i) => +r.t - +reps[i].t).filter(g => g > 0.2);
+        if (gaps.length) {
+          const h = Math.max(0.3, medArr(gaps) * kT / 2);
+          if (Math.abs(h - (halfDown + halfUp) / 2) > 0.4) { halfDown = h; halfUp = h; }
+        }
+      }
+      const period = halfDown + halfUp;
       const ideal = [];
       for (const k of [-1, 0, 1]) {
-        const tc = tA + k * 2 * half;
-        for (const [f, y] of [[-1, top], [-0.5, (top + bot) / 2], [0, bot], [0.5, (top + bot) / 2], [1, top]]) {
-          const x = tc + f * half;
+        const tc = tA + k * period;                  // bottom of each rep
+        for (const [f, y] of [[-halfDown, top], [-halfDown / 2, (top + bot) / 2], [0, bot],
+                              [halfUp / 2, (top + bot) / 2], [halfUp, top]]) {
+          const x = tc + f;
           if (x >= tArr[0] && x <= tArr[tArr.length - 1]) ideal.push({ x, y });
         }
       }
-      if (ideal.length < 4) { curveDiag.reason = `ideal template fell outside the clip window (rep spacing ${(2 * half).toFixed(2)} s)`; return null; }
-      curveDiag.reason = `rendered (${isPush ? "elbow" : "knee"} angle, ${you.length} frames, ${reps.length} reps detected, ideal period ${(2 * half).toFixed(2)} s)`;
+      if (ideal.length < 4) { curveDiag.reason = `ideal template fell outside the clip window (rep period ${period.toFixed(2)} s)`; return null; }
+      curveDiag.reason = `rendered (${isPush ? "elbow" : "knee"} angle, ${you.length} frames, ${reps.length} reps detected, ideal period ${period.toFixed(2)} s = ${halfDown.toFixed(2)} down + ${halfUp.toFixed(2)} up)`;
       const c = chartCanvas({
         title: isPush ? "Elbow angle across the reps \u2014 you vs. ideal" : "Knee angle across the reps \u2014 you vs. ideal",
         xLabel: "time (s)", yLabel: isPush ? "elbow angle (\u00b0)" : "knee angle (\u00b0)",
