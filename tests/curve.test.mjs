@@ -32,11 +32,13 @@ const oneLiner = re => {
 const body = [
   oneLiner(/^const jumpCmFromAir = .*$/m),
   grab("const angDeg"),
+  grab("function clipWindow"),
   grab("function idealForceTemplate()"),
   grab("function idealHeightTemplate("),
-  "return { angDeg, jumpCmFromAir, idealForceTemplate, idealHeightTemplate };"
+  grab("function idealDepthWaveTemplate("),
+  "return { angDeg, jumpCmFromAir, clipWindow, idealForceTemplate, idealHeightTemplate, idealDepthWaveTemplate };"
 ].join("\n");
-const { angDeg, jumpCmFromAir, idealForceTemplate, idealHeightTemplate } = new Function(body)();
+const { angDeg, jumpCmFromAir, clipWindow, idealForceTemplate, idealHeightTemplate, idealDepthWaveTemplate } = new Function(body)();
 
 let failed = 0;
 const ok = (name, cond, extra = "") => {
@@ -69,25 +71,30 @@ ok("height template: x strictly increasing", xOrdered(h));
 ok("height template: stays inside the plotted window",
   h.every(p => p.x >= -650 && p.x <= 650));
 ok("height template: countermovement reaches the stature-scaled depth",
-  Math.abs(Math.min(...h.map(p => p.y)) + dip) < 0.01,
-  `min ${Math.min(...h.map(p => p.y)).toFixed(1)} cm vs ideal ${dip} cm`);
+  Math.abs(Math.min(...h.filter(p => p.x < 0).map(p => p.y)) + dip) < 0.01,
+  `dip ${Math.min(...h.filter(p => p.x < 0).map(p => p.y)).toFixed(1)} cm vs ideal ${dip} cm`);
 ok("height template: flight apex matches the height implied by air time",
   Math.abs(Math.max(...h.map(p => p.y)) - jumpCmFromAir(airMs)) < 0.6,
   `apex ${Math.max(...h.map(p => p.y)).toFixed(1)} cm vs ${jumpCmFromAir(airMs).toFixed(1)} cm`);
 ok("height template: hips rise through the second half of the drive",
   h.filter(p => p.x < 0 && p.x > -60).every((p, i, arr) => !i || p.y > arr[i - 1].y));
-/* A short flight leaves room in the ±650 ms window for the landing to show; a
-   long one pushes the absorption past the edge, where it is clipped rather than
-   drawn out over data that doesn't exist. Both behaviours are intended. */
+ok("height template: load-free flight arc is entirely above the stance line",
+  h.filter(p => p.x > 0 && p.x < airMs).every(p => p.y > 0));
+/* The method section is explicit that landing absorption is DEEPER than the
+   countermovement, so the ideal must show that, not a softer landing. */
 {
-  const hShort = idealHeightTemplate(dip, 300);
-  ok("height template: landing sinks below stance then recovers toward it",
-    hShort.some(p => p.x > 300 && p.y < -dip * 0.4) && hShort.at(-1).y > -6,
-    `last x ${hShort.at(-1).x} ms, y ${hShort.at(-1).y.toFixed(1)} cm`);
+  const hShort = idealHeightTemplate(dip, 250);          // short flight leaves room for it
+  const after = hShort.filter(p => p.x >= 250);
+  ok("height template: landing absorbs DEEPER than the countermovement (per method section)",
+    Math.min(...after.map(p => p.y)) < -dip,
+    `landing trough ${Math.min(...after.map(p => p.y)).toFixed(1)} cm vs dip ${dip} cm`);
+  ok("height template: landing starts at the touchdown line and comes back up",
+    after[0].y === 0 && after.at(-1).y > after.reduce((m, p) => Math.min(m, p.y), 0),
+    `touchdown ${after[0].y.toFixed(1)} cm, last ${after.at(-1).y.toFixed(1)} cm`);
   const hLong = idealHeightTemplate(dip, airMs);
-  ok("height template: a long flight clips the ideal at the window edge instead of inventing data",
-    hLong.at(-1).x === 650 && Math.abs(hLong.at(-1).y) < 1e-9,
-    `last x ${hLong.at(-1).x} ms, y ${hLong.at(-1).y} cm`);
+  ok("height template: a long flight is CLIPPED at the window edge, not faked back to zero",
+    hLong.at(-1).x === 650 && hLong.at(-1).y < -5,
+    `last x ${hLong.at(-1).x} ms, y ${hLong.at(-1).y.toFixed(1)} cm`);
 }
 ok("height template: a long air time still plots (clipped, not empty)",
   idealHeightTemplate(20, 1400).length >= 6);
@@ -105,6 +112,44 @@ ok("jumpCmFromAir: 0.5 s flight is ~30.7 cm", Math.abs(jumpCmFromAir(500) - 30.6
   jumpCmFromAir(500).toFixed(2) + " cm");
 ok("jumpCmFromAir: 0.3 s flight is ~11 cm", Math.abs(jumpCmFromAir(300) - 11.04) < 0.1,
   jumpCmFromAir(300).toFixed(2) + " cm");
+
+/* ── squat body-centre wave (the signal the depth metric is measured from) ── */
+{
+  const w = idealDepthWaveTemplate(24, 3.0, 0.7, 0.5, 0, 8);
+  ok("depth wave: every point is a finite {x,y}", finitePts(w));
+  ok("depth wave: x strictly increasing", xOrdered(w));
+  ok("depth wave: stays inside the clip window", w.every(p => p.x >= 0 && p.x <= 8));
+  ok("depth wave: troughs reach the prescribed depth",
+    Math.abs(Math.min(...w.map(p => p.y)) + 24) < 0.01,
+    `trough ${Math.min(...w.map(p => p.y)).toFixed(1)} cm`);
+  ok("depth wave: returns to the standing line between reps",
+    w.filter(p => Math.abs(p.y) < 0.01).length >= 3);
+  ok("depth wave: repeats at the athlete's own period",
+    w.filter(p => Math.abs(p.y + 24) < 0.01).length >= 2,
+    `${w.filter(p => Math.abs(p.y + 24) < 0.01).length} troughs in 8 s`);
+  ok("depth wave: an asymmetric rep (slow down, fast up) keeps its shape",
+    (() => {
+      const a = idealDepthWaveTemplate(20, 3.0, 1.2, 0.4, 2.0, 4.0);
+      const bot = a.find(p => p.x === 3.0), top = a.find(p => p.x === 3.4);
+      return !!bot && !!top && bot.y === -20 && top.y === 0;
+    })());
+  ok("depth wave: a window narrower than part of a rep still plots",
+    idealDepthWaveTemplate(20, 3.0, 0.7, 0.5, 2.6, 3.1).length >= 2);
+}
+
+/* ── window clipping (keeps a clipped ideal from inventing a recovery) ── */
+ok("clipWindow: a short polyline is returned unchanged",
+  JSON.stringify(clipWindow([{ x: 0, y: 1 }, { x: 1, y: 2 }], -5, 5)) ===
+  JSON.stringify([{ x: 0, y: 1 }, { x: 1, y: 2 }]));
+ok("clipWindow: endpoint is interpolated, not snapped to a neighbour",
+  (() => {
+    const c = clipWindow([{ x: 0, y: 0 }, { x: 10, y: 100 }], 0, 4);
+    return c.length === 2 && c[1].x === 4 && Math.abs(c[1].y - 40) < 1e-9;
+  })());
+ok("clipWindow: nothing inside the window is dropped",
+  clipWindow([{ x: 0, y: 0 }, { x: 2, y: 5 }, { x: 4, y: 1 }], 0, 4).length === 3);
+ok("clipWindow: a line entirely outside the window yields nothing",
+  clipWindow([{ x: 10, y: 0 }, { x: 20, y: 1 }], 0, 5).length === 0);
 
 /* ── joint-angle geometry (the squat and push-up curves plot this) ── */
 const P = (x, y) => ({ x, y });

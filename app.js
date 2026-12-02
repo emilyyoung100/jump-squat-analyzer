@@ -1507,6 +1507,10 @@ function analyzeSquat(samples, cfg) {
   const rep = {
     mode: `Squat — ${protocol === "paused" ? "paused" : protocol === "single" ? "single-leg" : "normal"} protocol`,
     score, subs,
+    /* The movement-curve graph draws the paper's squat signal — body-centre
+       height above the floor line, zeroed at standing — so it must use these
+       same arrays rather than re-derive a baseline of its own. */
+    geom: { hipHm: hip, base, ppm, floorY, bottomIdx: bottoms, depthCm },
     metrics: [
       ...trimMetrics(),
       ["Reps detected", String(bottoms.length), `${compliantN} met the protocol rules` + (compliantN < bottoms.length ? " — see breakdown" : "")],
@@ -2279,14 +2283,48 @@ function idealForceTemplate() {
           [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
     .map(([x, y]) => ({ x, y }));
 }
-function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 0.55, jumpCm = jumpCmFromAir(airMs)) {
-  return [[-650, 0], [-470, -dipCm * 0.3], [-300, -dipCm * 0.85], [-160, -dipCm], [-40, -dipCm * 0.55]]
+/* Trim a polyline to a plotting window. Points past the edge are DROPPED with
+   one interpolated endpoint at the edge — appending a synthetic "back to zero"
+   point instead would draw a fake recovery that the data never showed. */
+function clipWindow(pts, lo, hi) {
+  const at = (p, q, x) => ({ x, y: p.y + (q.y - p.y) * (x - p.x) / (q.x - p.x) });
+  const out = [];
+  const push = p => { if (!out.length || p.x > out.at(-1).x) out.push(p); };
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < lo && i + 1 < pts.length && pts[i + 1].x >= lo) push(at(p, pts[i + 1], lo));
+    if (p.x > hi && i > 0 && pts[i - 1].x <= hi) { push(at(pts[i - 1], p, hi)); break; }
+    if (p.x >= lo && p.x <= hi) push(p);
+  }
+  return out;
+}
+function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 1.2, jumpCm = jumpCmFromAir(airMs)) {
+  const pts = [[-650, 0], [-470, -dipCm * 0.3], [-300, -dipCm * 0.85], [-160, -dipCm], [-40, -dipCm * 0.55]]
     .map(([x, y]) => ({ x, y }))
     .concat([0.15, 0.35, 0.5, 0.65, 0.85].map(u => ({ x: airMs * u, y: 4 * jumpCm * u * (1 - u) })))
     .concat([[airMs, 0], [airMs + 110, -landCm * 0.6], [airMs + 200, -landCm],
-             [airMs + 340, -landCm * 0.4], [airMs + 520, -4], [650, 0]].map(([x, y]) => ({ x, y })))
-    .filter(p => p.x >= -650 && p.x <= 650)
+             [airMs + 340, -landCm * 0.4], [airMs + 520, -4], [airMs + 700, 0]].map(([x, y]) => ({ x, y })))
     .sort((a, b) => a.x - b.x);
+  return clipWindow(pts, -650, 650);
+}
+/* Ideal squat body-centre wave: quiet stance → countermovement depth → full
+   extension, repeated at the athlete's own tempo. This is the squat signal the
+   method section uses (body-centre height), with the phase structure of the
+   jump figure: descent, bottom, ascent back to the standing line. */
+function idealDepthWaveTemplate(dipCm, tBottom, halfDown, halfUp, tLo, tHi) {
+  const period = halfDown + halfUp;
+  const pts = [];
+  for (let k = -2; k <= 2; k++) {
+    const tc = tBottom + k * period;
+    for (const [f, y] of [[-halfDown, 0], [-halfDown * 0.6, -dipCm * 0.5], [0, -dipCm],
+                          [halfUp * 0.6, -dipCm * 0.5], [halfUp, 0]]) {
+      pts.push({ x: tc + f, y });
+    }
+  }
+  /* Clip rather than pre-filter: a clip window that starts or ends mid-rep still
+     gets an honest endpoint instead of the wave stopping at nothing. */
+  return clipWindow(pts.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .sort((a, b) => a.x - b.x), tLo, tHi);
 }
 function movementCurve(rep) {
   try {
@@ -2379,7 +2417,8 @@ function movementCurve(rep) {
            and height, because this graph is about how the jump is shaped — how
            high it is, the score already judges. */
         const dip = Math.max(12, Math.min(40, (lastCfg.heightCm || 170) * 0.15));
-        const land = dip * 0.55;
+        const land = dip * 1.2;   // per the method section: landing absorption is
+                                  // DEEPER than the countermovement, not softer
         const capHead = `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive`;
         const capTail = `Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. How HIGH you jump is what the score judges; this graph is about how you get there.`;
         if (gm && gm.flightValid === false) {
@@ -2398,7 +2437,10 @@ function movementCurve(rep) {
               .map(([x, y]) => ({ x, y })).filter(p => p.x <= 650);
             if (ideal2.length < 3) ideal2 = null;
           }
-          capText = `${capHead}, and the landing absorbed over about ${land.toFixed(0)} cm — but the dashed line STOPS at takeoff. ${capTail} Read the SHAPE where both measurements agree: a blue wave that turns above the dashed bottom is a shallow countermovement, and hips sinking deep after touchdown is the landing giving back what the takeoff earned. Why the flight is left out: this clip's two height methods disagree (flight time implies ${(gm.hFromFlight * 100).toFixed(1)} cm, hips rose ${(gm.hipRise * 100).toFixed(1)} cm), the same disagreement the report warns about. A flight arc built from either number would be a guess, not a target — that gap is a CAMERA problem (zoom, pan, feet cropping out), not a form problem. Reshoot per the report's filming note to unlock the flight comparison.`;
+          const landNote = ideal2
+            ? `the landing absorption is drawn as its OWN dashed segment after touchdown, sinking about ${land.toFixed(0)} cm`
+            : `the landing itself falls outside this window`;
+          capText = `${capHead} — but the dashed flight arc is left out, and ${landNote}. ${capTail} Read the SHAPE where both measurements agree: a blue wave that turns above the dashed bottom is a shallow countermovement, and after touchdown the hips SHOULD sink deeper than the countermovement dip (a good landing absorbs more than the countermovement asked for) — what to fix is a blue landing that slams far past the dashed line or never climbs back. Why the flight is left out: this clip's two height methods disagree (flight time implies ${(gm.hFromFlight * 100).toFixed(1)} cm, hips rose ${(gm.hipRise * 100).toFixed(1)} cm), the same disagreement the report warns about. A flight arc built from either number would be a guess, not a target — that gap is a CAMERA problem (zoom, pan, feet cropping out), not a form problem. Reshoot per the report's filming note to unlock the flight comparison.`;
           curveDiag.reason += ` \u2014 flight arc withheld: the two height methods disagree`;
         } else {
           const iPk = raw.reduce((b, p, i) => p.y > raw[b].y ? i : b, 0);
@@ -2408,7 +2450,7 @@ function movementCurve(rep) {
           const jumpCm = Math.max(3, Math.min(90, raw[iPk].y));
           ideal = idealHeightTemplate(dip, airMs, land, jumpCm);
           if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
-          capText = `${capHead}, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. ${capTail} Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc, or hips sinking deep after touchdown, is the landing giving back what the takeoff earned.`;
+          capText = `${capHead}, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. ${capTail} Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc is a slow first step off the ground; and after touchdown the hips should sink deeper than the countermovement dip — a landing that slams far past the dashed line, or stays down, is the fault, not the depth itself.`;
         }
       }
       curveDiag.jumpView = asForce ? "force" : "hip height";
@@ -2477,18 +2519,50 @@ function movementCurve(rep) {
         }
       }
       if (ideal.length < 4) { curveDiag.reason = `ideal template fell outside the clip window (rep period ${period.toFixed(2)} s)`; return null; }
-      curveDiag.reason = `rendered (${isPush ? "elbow" : "knee"} angle, ${you.length} frames, ${reps.length} reps detected, ideal period ${period.toFixed(2)} s = ${halfDown.toFixed(2)} down + ${halfUp.toFixed(2)} up)`;
-      const c = chartCanvas({
+      const cAngle = chartCanvas({
         title: isPush ? "Elbow angle across the reps \u2014 you vs. ideal" : "Knee angle across the reps \u2014 you vs. ideal",
         xLabel: "time (s)", yLabel: isPush ? "elbow angle (\u00b0)" : "knee angle (\u00b0)",
         yMin: 0, yMax: 200, yTicks: [0, 50, 100, 150, 200],
         series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
         legend: [{ label: `ideal rep (bottom at ${bot}\u00b0)`, color: "#94a3b8" }, { label: "you (measured)", color: "#2563eb" }]
       });
-      return c && { url: c.toDataURL("image/png"),
-        cap: isPush
-          ? "Grey dashed = the ideal push-up wave at YOUR tempo: full lockout at the top (180\u00b0), controlled down to 90\u00b0 elbow, a crisp pause-free reversal, full lockout again. Blue = your measured elbow angle each frame. Where your waves turn BEFORE reaching the dashed bottom, that rep came up short; flat tops mean the elbows never locked out."
-          : "Grey dashed = the ideal squat wave at YOUR tempo: from standing (180\u00b0 knee) down to thigh-parallel (\u2248100\u00b0) and back to full extension, same depth every rep. Blue = your measured knee angle. Waves that turn early = shallow reps; growing gaps between successive bottoms = depth fading with fatigue." };
+      const capAngle = isPush
+        ? "Grey dashed = the ideal push-up wave at YOUR tempo: full lockout at the top (180\u00b0), controlled down to 90\u00b0 elbow, a crisp pause-free reversal, full lockout again. Blue = your measured elbow angle each frame. Where your waves turn BEFORE reaching the dashed bottom, that rep came up short; flat tops mean the elbows never locked out."
+        : "Grey dashed = the ideal squat wave at YOUR tempo: from standing (180\u00b0 knee) down to thigh-parallel (\u2248100\u00b0) and back to full extension, same depth every rep. Blue = your measured knee angle. Waves that turn early = shallow reps; growing gaps between successive bottoms = depth fading with fatigue.";
+
+      /* Squats get a second, body-centre view: hip height above the floor line,
+         zeroed at standing. That is the signal the depth metric itself is
+         measured from, so the graph and the "Hip drop below standing" number
+         can never disagree — and it shows something the knee angle cannot,
+         whether she returns to full extension between reps. */
+      let cBody = null, capBody = "";
+      if (!isPush) {
+        const gm = Array.isArray(rep.geom?.hipHm) && rep.geom.hipHm.length === samples.length &&
+          Number.isFinite(rep.geom.base) ? rep.geom : null;
+        if (gm) {
+          const pts = [];
+          for (let i = 0; i < samples.length; i++)
+            if (Number.isFinite(gm.hipHm[i])) pts.push({ x: samples[i].t * kT, y: (gm.hipHm[i] - gm.base) * 100 });
+          const dip = Math.max(10, Math.min(45, (lastCfg.heightCm || 170) * 0.15));
+          const idealB = pts.length >= 8
+            ? idealDepthWaveTemplate(dip, tA, halfDown, halfUp, pts[0].x, pts.at(-1).x) : [];
+          if (pts.length >= 8 && idealB.length >= 4) {
+            cBody = chartCanvas({
+              title: "Body-centre (hip) height through the reps \u2014 you vs. ideal",
+              xLabel: "time (s)", yLabel: "hip height vs. standing (cm, estimated)", zeroLine: 0,
+              series: [{ color: "#94a3b8", dash: [14, 10], pts: idealB }, { color: "#2563eb", pts }],
+              legend: [{ label: `ideal rep (${dip.toFixed(0)} cm hip drop)`, color: "#94a3b8" }, { label: "you (measured)", color: "#2563eb" }]
+            });
+            capBody = `Grey dashed = perfect-depth reps at YOUR tempo: hips fall about ${dip.toFixed(0)} cm below the standing line (15% of your height) and come all the way back to it, identical every rep. Blue = your hip midpoint above the detected floor line — the same measurement the "Hip drop below standing" metric uses. Read the troughs: a blue bottom above the dashed trough is a shallow rep; bottoms stepping progressively higher are depth lost to fatigue; a wave that never reaches the zero line means she is not standing fully between reps.`;
+          }
+        }
+      }
+      const cPrimary = cBody || cAngle;
+      if (!cPrimary) { curveDiag.reason = "chart could not be drawn from this data"; return null; }
+      const out = { url: cPrimary.toDataURL("image/png"), cap: cBody ? capBody : capAngle };
+      if (cBody && cAngle) { out.url2 = cAngle.toDataURL("image/png"); out.cap2 = capAngle; }
+      curveDiag.reason = `rendered (${isPush ? "elbow" : "knee"} angle${cBody ? " + body-centre height" : ""}, ${you.length} frames, ${reps.length} reps detected, ideal period ${period.toFixed(2)} s = ${halfDown.toFixed(2)} down + ${halfUp.toFixed(2)} up)`;
+      return out;
     }
     curveDiag.reason = `no curve defined for "${rep.mode}"`;
   } catch (e) {
@@ -2554,16 +2628,19 @@ function renderReport(rep) {
     rt.querySelectorAll(".seekbtn").forEach(b => b.onclick = () => seekTo(+b.dataset.t));
   } else rp.classList.add("hidden");
 
-  /* Movement curve — one figure-style plot for this mode: the ideal rep shape
-     (dashed) overlaid on your measured trace. Skips itself silently when the
-     clip doesn't have enough clean data to draw honestly. */
+  /* Movement curve — figure-style plots for this mode: the ideal rep shape
+     (dashed) overlaid on your measured trace. A mode may return a second view
+     (e.g. squats get body-centre height AND knee angle). Skips itself silently
+     when the clip doesn't have enough clean data to draw honestly. */
   {
     const cp = $("curvePanel");
     const cu = movementCurve(rep);
     if (cu) {
       cp.classList.remove("hidden");
-      $("curveWrap").innerHTML = `<img src="${cu.url}" alt="movement curve" style="width:100%;height:auto;border:1px solid #e2e8f0;border-radius:10px">`;
-      $("curveCap").textContent = cu.cap;
+      const fig = (url, cap, tag) =>
+        `<figure style="margin:0 0 14px"><img src="${url}" alt="movement curve ${tag}" style="width:100%;height:auto;border:1px solid #e2e8f0;border-radius:10px">` +
+        `${cap ? `<figcaption style="font-size:12.5px;color:#475569;line-height:1.5;margin-top:6px">${cap}</figcaption>` : ""}</figure>`;
+      $("curveWrap").innerHTML = fig(cu.url, cu.cap, "1") + (cu.url2 ? fig(cu.url2, cu.cap2, "2") : "");
     } else {
       cp.classList.add("hidden");
       $("curveWrap").innerHTML = "";
