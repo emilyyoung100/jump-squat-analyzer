@@ -2461,10 +2461,12 @@ function movementCurve(rep) {
       }
       curveDiag.jumpView = asForce ? "force" : "hip height";
       curveDiag.reason = `rendered (${asForce ? "force" : "hip height"} view, ${you.length} frames, ${best.pre} before / ${best.post} after takeoff)`;
-      /* lift the pen over any stretch of missing frames (> 2.5 frame periods),
-         so the blue line never bridges a hole in the pose data with a straight
-         segment the video never showed */
-      const brGap = Math.max(60, 2500 / Math.max(1, k.fps));
+      /* lift the pen over any stretch of missing frames longer than ~4 frame
+         periods (single dropped frames stay joined — at 20 fps pose sampling
+         they are routine and bridging 200 ms of them says little), so a real
+         hole in the pose data is not drawn as a straight segment the video
+         never showed */
+      const brGap = Math.max(80, 4000 / Math.max(1, k.fps));
       const c = chartCanvas(asForce ? {
         title: "Vertical force through the jump \u2014 you vs. ideal",
         xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "force, % of bodyweight (estimated)",
