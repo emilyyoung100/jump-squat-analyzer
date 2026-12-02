@@ -31,11 +31,12 @@ const oneLiner = re => {
 
 const body = [
   oneLiner(/^const jumpCmFromAir = .*$/m),
+  grab("const angDeg"),
   grab("function idealForceTemplate()"),
   grab("function idealHeightTemplate("),
-  "return { jumpCmFromAir, idealForceTemplate, idealHeightTemplate };"
+  "return { angDeg, jumpCmFromAir, idealForceTemplate, idealHeightTemplate };"
 ].join("\n");
-const { jumpCmFromAir, idealForceTemplate, idealHeightTemplate } = new Function(body)();
+const { angDeg, jumpCmFromAir, idealForceTemplate, idealHeightTemplate } = new Function(body)();
 
 let failed = 0;
 const ok = (name, cond, extra = "") => {
@@ -104,6 +105,17 @@ ok("jumpCmFromAir: 0.5 s flight is ~30.7 cm", Math.abs(jumpCmFromAir(500) - 30.6
   jumpCmFromAir(500).toFixed(2) + " cm");
 ok("jumpCmFromAir: 0.3 s flight is ~11 cm", Math.abs(jumpCmFromAir(300) - 11.04) < 0.1,
   jumpCmFromAir(300).toFixed(2) + " cm");
+
+/* ── joint-angle geometry (the squat and push-up curves plot this) ── */
+const P = (x, y) => ({ x, y });
+ok("angDeg: a fully extended limb reads 180", Math.abs(angDeg(P(0, 0), P(1, 0), P(2, 0)) - 180) < 0.01);
+ok("angDeg: a right-angle knee reads 90", Math.abs(angDeg(P(1, 0), P(1, 1), P(2, 1)) - 90) < 0.01);
+ok("angDeg: an equilateral joint reads 60", Math.abs(angDeg(P(0, 0), P(1, 0), P(0.5, Math.sqrt(3) / 2)) - 60) < 0.01);
+ok("angDeg: a fully folded limb reads ~0", angDeg(P(1, 0), P(0, 0), P(-0.999, 0.001)) > 179);
+ok("angDeg: never returns NaN on a collapsed (zero-length) segment",
+  Number.isFinite(angDeg(P(1, 1), P(1, 1), P(2, 2))));
+ok("angDeg: independent of which side is passed first",
+  Math.abs(angDeg(P(0, 0), P(1, 0), P(1, 1)) - angDeg(P(1, 1), P(1, 0), P(0, 0))) < 0.01);
 
 console.log(failed ? `\n${failed} curve check(s) FAILED` : "\nall curve checks passed");
 process.exit(failed ? 1 : 0);
