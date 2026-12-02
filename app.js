@@ -1239,6 +1239,11 @@ function analyzeJump(samples, cfg) {
   };
 
   rep.perspective = jumpPerspective(jumpCm, cfg, bench, levelExp);
+  /* The movement-curve graph has to be drawn on the SAME yardstick the score
+     uses, or the picture and the numbers disagree: hipHm is hip height above
+     the detected floor line (so a panning camera can't tilt it) and base is the
+     quiet-stance median the depth and rise metrics are measured from. */
+  rep.geom = { hipHm, base, ppm, floorY, apexIdx: apex, quietFrames: stand.length };
   /* Task 5 — event times so each cue can link to the frame it is about. */
   const ev = rep.ev = { crouchT: samples[crouch].t, takeoffT: tTakeoff, landT: tLand, apexT: samples[apex].t };
   if (!heightTrusted) {
@@ -2273,8 +2278,7 @@ function idealForceTemplate() {
           [5, 0], [140, 0], [200, 220], [320, 95], [450, 108], [650, 100]]
     .map(([x, y]) => ({ x, y }));
 }
-function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 0.55) {
-  const jumpCm = jumpCmFromAir(airMs);
+function idealHeightTemplate(dipCm, airMs, landCm = dipCm * 0.55, jumpCm = jumpCmFromAir(airMs)) {
   return [[-650, 0], [-470, -dipCm * 0.3], [-300, -dipCm * 0.85], [-160, -dipCm], [-40, -dipCm * 0.55]]
     .map(([x, y]) => ({ x, y }))
     .concat([0.15, 0.35, 0.5, 0.65, 0.85].map(u => ({ x: airMs * u, y: 4 * jumpCm * u * (1 - u) })))
@@ -2350,7 +2354,14 @@ function movementCurve(rep) {
       if (asForce) {
         capText = "Grey dashed = the textbook jump-squat force trace: stance at 100%, the countermovement UNLOAD dip, a strong propulsive peak (250%+ BW) right before takeoff, ZERO through flight, then the landing impact. Blue = your estimated curve (hip centre-of-mass acceleration \u00d7 mass) \u2014 aligned to your takeoff. Video pose is not a force plate: read the SHAPE (dip depth, peak height, clean flight zero), not exact numbers.";
       } else {                                    // hip-height view of the same rep
-        const raw = inWindow(k.ys).map(p => ({ x: p.x, y: (p.y - k.base) * 100 }));
+        /* Same yardstick as the score, when the analyzer left one behind: hip
+           height above the detected floor line, zeroed at quiet stance. A
+           floor-referenced height survives a drifting camera; a whole-clip
+           average does not, and the zero line ends up inside the athlete. */
+        const gm = Array.isArray(rep.geom?.hipHm) && rep.geom.hipHm.length === k.ys.length &&
+          Number.isFinite(rep.geom.base) ? rep.geom : null;
+        const above = gm ? gm.hipHm.map(h => h - gm.base) : k.ys.map(v => v - k.base);
+        const raw = inWindow(above).map(p => ({ x: p.x, y: p.y * 100 }));
         if (raw.length < 12) {
           curveDiag.reason = `jump curve: only ${raw.length} usable hip-height frames around takeoff (need 12)`;
           return null;
@@ -2359,17 +2370,23 @@ function movementCurve(rep) {
         curveDiag.forceSkipped = k.fps < 30 ? `only ${k.fps.toFixed(0)} fps`
           : k.medAbsA > 4 ? `median hip acceleration ${k.medAbsA.toFixed(1)} m/s\u00b2`
           : "too few frames near takeoff";
-        /* Ideal centre-of-mass rep: a full countermovement, a clean parabolic
-           flight, an absorbed landing. Depth is scaled by stature (15% of
-           height, clamped to a human 12–40 cm), flight by measured air time. */
+        curveDiag.heightRef = gm ? `quiet stance, floor-referenced (${gm.quietFrames} frames)` : "modal hip height (fallback)";
+        /* Ideal centre-of-mass shape: a full countermovement, a brisk symmetric
+           drive, a clean flight, an absorbed landing. Depth is scaled by
+           STATURE (15% of height, clamped to a human 12–40 cm) so a shallow dip
+           still looks shallow; the flight arc spans the athlete's OWN air time
+           and height, because this graph is about how the jump is shaped — how
+           high it is, the score already judges. */
         const dip = Math.max(12, Math.min(40, (lastCfg.heightCm || 170) * 0.15));
-        const airMs = Number.isFinite(rep.ev?.landT) && Number.isFinite(rep.ev?.takeoffT)
-          ? Math.min(900, Math.max(80, (rep.ev.landT - rep.ev.takeoffT) * 1000)) : 450;
-        const jumpCm = Math.max(3, Math.min(80, jumpCmFromAir(airMs)));
+        const iPk = raw.reduce((b, p, i) => p.y > raw[b].y ? i : b, 0);
+        const backDown = raw.slice(iPk).find(p => p.y <= 0);
+        const airMs = Math.min(1200, Math.max(80, Number.isFinite(backDown?.x) ? backDown.x
+          : Number.isFinite(rep.ev?.landT) ? (rep.ev.landT - best.t0) * 1000 : 450));
+        const jumpCm = Math.max(3, Math.min(90, raw[iPk].y));
         const land = dip * 0.55;
-        ideal = idealHeightTemplate(dip, airMs, land);
+        ideal = idealHeightTemplate(dip, airMs, land, jumpCm);
         if (ideal.length < 6) { curveDiag.reason = "jump curve: the ideal height template fell outside the clip window"; return null; }
-        capText = `Grey dashed = a textbook jump squat at your flight time: hips sink about ${dip.toFixed(0)} cm in the countermovement, a smooth parabolic flight arc peaking near ${jumpCm.toFixed(0)} cm, then the landing absorbed over another ${land.toFixed(0)} cm. Blue = your hip height (hip midpoint \u2248 centre of mass, estimated from pose). Read the SHAPE: how deep and how brisk the dip is, whether the flight arc is clean, and how far the hips sink after landing. The dashed curve is scaled by your height and air time, not by your depth \u2014 so a shallow countermovement shows up as a shallow blue wave.`;
+        capText = `Grey dashed = the same jump with textbook shape: hips sink about ${dip.toFixed(0)} cm (15% of your height) into the countermovement, a brisk symmetric drive, a clean flight arc across your own ${airMs.toFixed(0)} ms of air, then the landing absorbed over another ${land.toFixed(0)} cm. Blue = your hip midpoint \u2248 centre of mass, measured the way the score measures depth \u2014 height above the detected floor line, zero at quiet stance. Read the SHAPE: a blue wave that turns above the dashed bottom is a shallow countermovement; a lopsided flight arc, or hips sinking deep after touchdown, is the landing giving back what the takeoff earned. How HIGH you jump is what the score judges; this graph is about how you get there.`;
       }
       curveDiag.jumpView = asForce ? "force" : "hip height";
       curveDiag.reason = `rendered (${asForce ? "force" : "hip height"} view, ${you.length} frames, ${best.pre} before / ${best.post} after takeoff)`;
@@ -2381,7 +2398,7 @@ function movementCurve(rep) {
         legend: [{ label: "ideal jump-squat force curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
       } : {
         title: "Hip (centre-of-mass) height through the jump \u2014 you vs. ideal",
-        xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "hip height vs. standing (cm, estimated)",
+        xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "hip height vs. quiet stance (cm, estimated)",
         zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
         series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
         legend: [{ label: "ideal jump-squat height curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]

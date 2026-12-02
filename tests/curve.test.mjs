@@ -93,6 +93,11 @@ ok("height template: a long air time still plots (clipped, not empty)",
 ok("height template: a deep jumper gets a deeper ideal",
   Math.min(...idealHeightTemplate(38, 500).map(p => p.y)) <
   Math.min(...idealHeightTemplate(14, 500).map(p => p.y)));
+ok("height template: a measured jump height can override the air-time estimate",
+  Math.abs(Math.max(...idealHeightTemplate(20, 500, 11, 45).map(p => p.y)) - 45) < 0.6,
+  `apex ${Math.max(...idealHeightTemplate(20, 500, 11, 45).map(p => p.y)).toFixed(1)} cm vs 45 cm`);
+ok("height template: a long measured air time still lands inside the window",
+  idealHeightTemplate(25, 1200, 14, 40).every(p => p.x >= -650 && p.x <= 650));
 
 /* ── physics helper ── */
 ok("jumpCmFromAir: 0.5 s flight is ~30.7 cm", Math.abs(jumpCmFromAir(500) - 30.66) < 0.1,
