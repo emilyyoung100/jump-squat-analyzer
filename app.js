@@ -2378,11 +2378,36 @@ $("clipBtn").onclick = async () => {
     ? Object.entries(lastReport.ev).map(([k, v]) => [k, v]).filter(([, v]) => Number.isFinite(v)) : [];
 
   function drawHud(t) {
-    /* top banner: what this clip is + the score it earned */
+    /* top banner: what this clip is — short text, maxWidth-clamped so it
+       can never run off the edge like the old full-grade string did */
     ec.fillStyle = "rgba(10,12,18,.72)"; ec.fillRect(0, 0, W, 34 * sc);
     ec.fillStyle = "#e8e6e3"; ec.font = `600 ${13 * sc}px system-ui`; ec.textBaseline = "middle";
-    ec.fillText(`${lastReport.mode} · score ${lastReport.score} · ${gradeFor(lastReport.score)} · app ${APP_VERSION.split(" ")[0]}`, 10 * sc, 17 * sc);
+    ec.fillText(`${lastReport.mode} · app ${APP_VERSION.split(" ")[0]}`, 10 * sc, 17 * sc, W - 150 * sc);
     ec.textAlign = "right"; ec.fillText(t.toFixed(2) + " s", W - 10 * sc, 17 * sc); ec.textAlign = "left";
+
+    /* persistent score card — the rating itself, sized for a phone screen */
+    {
+      const uc = Math.min(W, H) / 420;                       // card scale from the frame's short side
+      const grade = gradeFor(lastReport.score);
+      const gLetter = (grade.trim()[0] || "?").toUpperCase();
+      const gWord = (grade.split("\u2014")[1] || grade).trim();
+      const cw2 = Math.min(W * 0.58, 210 * uc), cx = W - cw2 - 8 * uc;
+      const cy = 34 * sc + 8 * uc, chh = 80 * uc;
+      ec.fillStyle = lastReport.score >= 80 ? "rgba(34,197,94,.88)"
+        : lastReport.score >= 55 ? "rgba(234,179,8,.88)" : "rgba(220,38,38,.88)";
+      ec.beginPath();
+      if (ec.roundRect) ec.roundRect(cx, cy, cw2, chh, 14 * uc); else ec.rect(cx, cy, cw2, chh);
+      ec.fill();
+      ec.fillStyle = "#fff";
+      ec.font = `800 ${46 * uc}px system-ui`;
+      ec.fillText(gLetter, cx + 12 * uc, cy + chh / 2 + 2 * uc);
+      ec.textAlign = "right";
+      ec.font = `800 ${36 * uc}px system-ui`;
+      ec.fillText(String(lastReport.score), cx + cw2 - 12 * uc, cy + 30 * uc);
+      ec.font = `600 ${12.5 * uc}px system-ui`;
+      ec.fillText(`SCORE / 100 · ${gWord}`.toUpperCase(), cx + cw2 - 12 * uc, cy + 60 * uc, cw2 - 26 * uc);
+      ec.textAlign = "left";
+    }
 
     /* event markers: label the frame it happens on (takeoff/landing/apex/crouch) */
     const NAMES = { takeoffT: "TAKEOFF", landT: "LANDING", apexT: "APEX", crouchT: "BOTTOM" };
