@@ -2190,7 +2190,13 @@ function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)),
     g.strokeStyle = s.color; g.fillStyle = s.color; g.lineWidth = s.dash ? 4 : 4.5;
     if (s.dash) g.setLineDash(s.dash); else g.setLineDash([]);
     g.beginPath();
-    s.pts.forEach((p, i) => i ? g.lineTo(X(p.x), Y(p.y)) : g.moveTo(X(p.x), Y(p.y)));
+    /* maxGap: lift the pen where the trace skips time (frames dropped because
+       the joints were hidden or the feet were off the floor). Connecting those
+       would invent a straight-line transition the video never showed. */
+    s.pts.forEach((p, i) => {
+      if (!i || (s.maxGap && p.x - s.pts[i - 1].x > s.maxGap)) g.moveTo(X(p.x), Y(p.y));
+      else g.lineTo(X(p.x), Y(p.y));
+    });
     g.stroke();
     g.setLineDash([]);
     if (s.dots) for (const p of s.pts) { g.beginPath(); g.arc(X(p.x), Y(p.y), 5, 0, 7); g.fill(); }
@@ -2455,11 +2461,15 @@ function movementCurve(rep) {
       }
       curveDiag.jumpView = asForce ? "force" : "hip height";
       curveDiag.reason = `rendered (${asForce ? "force" : "hip height"} view, ${you.length} frames, ${best.pre} before / ${best.post} after takeoff)`;
+      /* lift the pen over any stretch of missing frames (> 2.5 frame periods),
+         so the blue line never bridges a hole in the pose data with a straight
+         segment the video never showed */
+      const brGap = Math.max(60, 2500 / Math.max(1, k.fps));
       const c = chartCanvas(asForce ? {
         title: "Vertical force through the jump \u2014 you vs. ideal",
         xLabel: "ms before (\u2212) / after (+) takeoff", yLabel: "force, % of bodyweight (estimated)",
         yMin: -5, zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
-        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
+        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you, maxGap: brGap }],
         legend: [{ label: "ideal jump-squat force curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
       } : {
         title: "Hip (centre-of-mass) height through the jump \u2014 you vs. ideal",
@@ -2467,7 +2477,7 @@ function movementCurve(rep) {
         zeroLine: 0, xTicks: [-600, -400, -200, 0, 200, 400, 600],
         series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal },
                  ...(ideal2 ? [{ color: "#94a3b8", dash: [14, 10], pts: ideal2 }] : []),
-                 { color: "#2563eb", pts: you }],
+                 { color: "#2563eb", pts: you, maxGap: brGap }],
         legend: [{ label: "ideal jump-squat height curve", color: "#94a3b8" }, { label: "you (estimated)", color: "#2563eb" }]
       });
       return c && { url: c.toDataURL("image/png"), cap: capText };
@@ -2519,11 +2529,17 @@ function movementCurve(rep) {
         }
       }
       if (ideal.length < 4) { curveDiag.reason = `ideal template fell outside the clip window (rep period ${period.toFixed(2)} s)`; return null; }
+      /* pen lifts over any gap longer than 2.5 frame periods (joints hidden) */
+      const tGap = (() => {
+        const d = [];
+        for (let i = 1; i < tArr.length; i++) if (tArr[i] > tArr[i - 1]) d.push(tArr[i] - tArr[i - 1]);
+        return Math.max(0.05, (d.length ? medArr(d) : 0.05) * 2.5);
+      })();
       const cAngle = chartCanvas({
         title: isPush ? "Elbow angle across the reps \u2014 you vs. ideal" : "Knee angle across the reps \u2014 you vs. ideal",
         xLabel: "time (s)", yLabel: isPush ? "elbow angle (\u00b0)" : "knee angle (\u00b0)",
         yMin: 0, yMax: 200, yTicks: [0, 50, 100, 150, 200],
-        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you }],
+        series: [{ color: "#94a3b8", dash: [14, 10], pts: ideal }, { color: "#2563eb", pts: you, maxGap: tGap }],
         legend: [{ label: `ideal rep (bottom at ${bot}\u00b0)`, color: "#94a3b8" }, { label: "you (measured)", color: "#2563eb" }]
       });
       const capAngle = isPush
@@ -2584,8 +2600,8 @@ function movementCurve(rep) {
               title: "Body-centre (hip) height through the reps \u2014 you vs. ideal",
               xLabel: "time (s)", yLabel: "hip height vs. full extension (cm, estimated)", zeroLine: 0,
               series: [{ color: "#94a3b8", dash: [14, 10], pts: idealB },
-                       { color: "#2563eb", pts },
-                       ...(airPts.length >= 2 ? [{ color: "#cbd5e1", dash: [3, 6], pts: airPts }] : [])],
+                       { color: "#2563eb", pts, maxGap: tGap },
+                       ...(airPts.length >= 2 ? [{ color: "#cbd5e1", dash: [3, 6], pts: airPts, maxGap: tGap }] : [])],
               legend: [{ label: `ideal rep (${dip.toFixed(0)} cm hip drop)`, color: "#94a3b8" },
                        { label: "you (feet down)", color: "#2563eb" },
                        ...(airPts.length >= 2 ? [{ label: "feet off floor \u2014 not reps", color: "#cbd5e1" }] : [])]
