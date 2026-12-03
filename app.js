@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.1 · 2026-12-03";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.2 · 2026-12-03";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1101,11 +1101,52 @@ function subFrameEdge(samples, trace, a, b, level) {
   return ta + f * (tb - ta);
 }
 
+/* ── Workbook Task 1, finished: ONE flight-time model ─────────────────────────
+   h = g·t²/8 used to be re-typed in the Jump tab (three copies), the Burpee tab (two
+   more, with 9.81 hard-coded) and the graph template — the same shape of bug the
+   manuscript reports in the published apps, where the Jump mode and the jump mode of
+   Squat disagreed because each kept its own arithmetic and its own constant. One
+   constant and one function now, and tests/height.test.mjs fails if a bare
+   `9.81 … / 8` reappears anywhere in the file. */
+const GRAV = 9.81;                                   // m/s² — the only gravity in the app
+/* The line the airborne clock waits for: the lowest visible point of either foot has
+   to clear this much of the detected floor line before a frame counts as airborne.
+   Scaled to the athlete's own height, so a tall athlete on a small camera is not held
+   to a taller requirement. Shared so both tabs time the SAME edge on the same clip. */
+const flightThrM = heightCm => Math.max(0.05, 0.045 * (heightCm / 100));
+/* Apex height of the centre of mass implied by a flight time, under constant g.
+   Returns null for a missing or non-positive flight, so "not measured" can never turn
+   into a zero-height jump in somebody's history. */
+function flightHeightM(tFlightSec) {
+  return Number.isFinite(tFlightSec) && tFlightSec > 0 ? GRAV * tFlightSec * tFlightSec / 8 : null;
+}
+/* What the clearance line costs, which is the manuscript's "clearance correction"
+   question. The clock starts when the feet clear the line and stops when they fall back
+   through it, so the true flight is longer than the timed one by roughly the time it
+   takes to cross that line at each end. With v₀ = g·t/2 and Δ ≈ clearance/v₀:
+       h(t + 2Δ) − h(t) = v₀·Δ + g·Δ²/2 = clr·(1 + 2·clr/(g·t²))  ≥ one clearance
+   The workbook's acceptance check — corrected minus uncorrected equals the clearance
+   under the model assumptions — is exactly this identity, so it is computed, printed
+   next to the height, and unit-tested. Read it as an UPPER bound and as a warning: the
+   model assumes the foot crosses the line at the centre-of-mass takeoff speed, while a
+   foot that swings and rotates after toe-off crosses it faster, so the real gap is
+   smaller; the figure grows as flights get short and athletes get tall, and on a small
+   jump it can exceed the height itself — which is the honest signal that the flight is
+   near the limit of what flight-time measurement resolves. It is deliberately NOT folded
+   into the reported height: a model estimate worth several centimetres would do more
+   damage to a session-to-session history than the bias it removed, so the app reports
+   the bias and keeps the conservative number. */
+function clearanceBiasM(thrM, tFlightSec) {
+  if (!(thrM > 0) || !(tFlightSec > 0)) return null;
+  const v0 = GRAV * tFlightSec / 2, d = thrM / v0;
+  return v0 * d + GRAV * d * d / 2;
+}
+
 function analyzeJump(samples, cfg) {
   const n = samples.length;
   if (n < 15) throw "Not enough pose data — use a clip where the full body is visible for at least ~1 s.";
   const ppm = bodyScale(samples, cfg.heightCm);
-  const g = 9.81;
+  const g = GRAV;                                     // one constant for the whole app
 
   /* Floor line and standing baseline come from the QUIET frames (feet on the
      floor), not from a fixed opening slice — the window we analyze is now
@@ -1128,7 +1169,7 @@ function analyzeJump(samples, cfg) {
 
   // flight window around apex (both feet off floor). Takeoff and landing are
   // interpolated BETWEEN frames, so flight time is not limited to whole frames.
-  const thr = Math.max(0.05, 0.045 * (cfg.heightCm / 100));
+  const thr = flightThrM(cfg.heightCm);               // one threshold formula, shared with the burpee tab
   let i0 = apex, i1 = apex;
   while (i0 > 0 && footUp[i0] > thr) i0--;
   while (i1 < n - 1 && footUp[i1] > thr) i1++;
@@ -1149,7 +1190,7 @@ function analyzeJump(samples, cfg) {
   const hipRise = Math.max(0, hip[apex] - base);
   const fpsEff = samples.length > 1 ? (samples.length - 1) / (samples.at(-1).t - samples[0].t) : 0;
   const airborneFrac = footUp.filter(h => h > thr).length / n;
-  let hFromFlight = g * tFlight * tFlight / 8;
+  let hFromFlight = flightHeightM(tFlight) ?? 0;
   const agrees = hipRise > 0.02 && hFromFlight > hipRise * 0.45 && hFromFlight < hipRise * 2.2;
   /* ── Athlete-confirmed frames (Review-the-frames panel) ───────────────────
      Broadcast and gym footage defeats the foot-height detector: strides,
@@ -1170,7 +1211,7 @@ function analyzeJump(samples, cfg) {
     let a2 = i0; for (let k = i0; k <= i1; k++) if (hip[k] > hip[a2]) a2 = k;
     apex = a2;
     tFlight = Math.max(0, tLand - tTakeoff) * kT;
-    hFromFlight = g * tFlight * tFlight / 8;
+    hFromFlight = flightHeightM(tFlight) ?? 0;
   }
   /* A confirmed flight skips the hip-rise cross-check (a human verified the
      feet left the floor) but keeps the plausibility guards — an unconverted
@@ -1179,7 +1220,7 @@ function analyzeJump(samples, cfg) {
     ? (tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 8)
     : (tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 12 && agrees);
   let jumpH, method;
-  if (flightValid) { jumpH = g * tFlight * tFlight / 8; method = manualConfirm ? "flight time (athlete-confirmed takeoff & landing)" : "flight time (sub-frame interpolated)"; }
+  if (flightValid) { jumpH = flightHeightM(tFlight) ?? 0; method = manualConfirm ? "flight time (athlete-confirmed takeoff & landing)" : "flight time (sub-frame interpolated)"; }
   else { /* Fallback: how far the hips rose above the STANDING baseline. Measuring from
             the crouch bottom instead adds the whole countermovement depth to the
             "jump height" — a real clip reported 43.8 in when the hips only rose 21 in
@@ -1376,6 +1417,24 @@ function analyzeJump(samples, cfg) {
       ["Height B — hip rise (standing→apex)", showIn(hipRise * 100), "context only — pixel-calibrated approximation, NOT the graded jump height; camera zoom/pan inflates it"],
       ["Height A/B agreement check", (hipRise > 0.02 && hFromFlight > 0.01) ? `${(Math.min(hFromFlight, hipRise) / Math.max(hFromFlight, hipRise) * 100).toFixed(0)}%` : "n/a",
         (hipRise > 0.02 && hFromFlight > 0.01) ? (agrees ? "methods agree — height is consistent" : "DISAGREE — timing or scale is wrong; scrub takeoff & landing to inspect") : "only one method had usable data"],
+      /* Task 1's other half, answered where the height is shown rather than buried in
+         the code. The flight clock starts when the feet CLEAR a line above the floor and
+         stops when they fall back through it, not at floor contact, so the true flight is
+         longer than the timed one and the height reads low. What it costs is computed
+         from the same constant-g model — corrected − uncorrected ≈ one clearance, the
+         identity the workbook asks to be checked — and printed as an UPPER bound, because
+         the model assumes the foot crosses the line at the centre-of-mass takeoff speed
+         while a swinging foot crosses it faster: the real gap is smaller, and the figure
+         is largest for the smallest jumps, which is itself the useful warning. It is
+         deliberately NOT applied: a correction that is a model estimate, worth several
+         centimetres on a small jump, would do more damage to a session-to-session history
+         than the bias it removed. The graded number stays the conservative one. */
+      ["Takeoff clearance line", flightValid && tFlight > 0
+        ? `${showCm(thr * 100)} above the floor line · height is LOW by up to ${showIn(clearanceBiasM(thr, tFlight) * 100, 1)}`
+        : showCm(thr * 100) + " above the floor line",
+        flightValid && tFlight > 0
+          ? `the airborne clock waits for the feet to clear this line and stops when they fall back through it, so about ${Math.round((thr / (GRAV * tFlight / 2)) * 1000)} ms is uncounted at each end of the flight. Re-timing the same model across the whole window (v₀ = g·t/2, Δ ≈ clearance/v₀) adds ${showIn(clearanceBiasM(thr, tFlight) * 100, 1)} — corrected minus uncorrected ≈ the clearance, as the method expects. Upper bound: a swinging foot crosses the line faster than the body's centre rises, so the true gap is smaller, and this figure is largest on the smallest jumps${clearanceBiasM(thr, tFlight) > hFromFlight ? " — here it is larger than the height itself, which means this flight is near the limit of what the method can resolve" : ""}. Reported, deliberately not applied: the graded height stays the conservative one, so your sessions stay comparable to each other.`
+          : "no validated flight was timed, so there is nothing to correct — and nothing is corrected automatically"],
       ["Countermovement depth", showIn(depthCm, 1), `${showCm(depthCm)} · ${parallaxOK ? "clear dip" : "⚠ shallow/no crouch"}`],
       ["Knee angle at bottom", `${knee.toFixed(0)}°`, knee > 130 ? "shallow" : knee >= 80 ? "good" : "deep"],
       ["Trunk lean @ takeoff", `${leanTakeoff.toFixed(0)}°`, ""],
@@ -1800,7 +1859,7 @@ function analyzeBurpee(samples, cfg) {
      through both tabs yields matching event times. */
   const loYs = samples.map(s => footLowY(s.pts));
   const floorY = med(loYs);
-  const thrA = Math.max(0.05, 0.045 * (cfg.heightCm / 100));
+  const thrA = flightThrM(cfg.heightCm);
   const footUpB = loYs.map(y => (floorY - y) / ppm);
   const air = footUpB.map(y => y > thrA);
   const airRuns = [];
@@ -1889,7 +1948,7 @@ function analyzeBurpee(samples, cfg) {
     }
     const getUp = fl ? (fl.t0 - samples[f.b].t) * kT : null;
     const tFlight = fl ? (fl.t1 - fl.t0) * kT : null;
-    const h = tFlight !== null ? 9.81 * tFlight * tFlight / 8 : null;
+    const h = flightHeightM(tFlight);
     const why = [];
     if (!fl) why.push("no jump after the push-up");
     else if (tFlight < 0.12) why.push("no real jump (flight too short)");
@@ -1935,7 +1994,7 @@ function analyzeBurpee(samples, cfg) {
        push-up in front of it is recorded as a broken chain and left those fields empty,
        but the jump is still there on the film and the graph has to say how high it was. */
     const tf = r.tFlight ?? (r.fl.t1 - r.fl.t0) * kT;
-    const hFly = Number.isFinite(r.h) && r.h > 0 ? r.h : 9.81 * (tf || 0) ** 2 / 8;
+    const hFly = Number.isFinite(r.h) && r.h > 0 ? r.h : (flightHeightM(tf) ?? 0);
     const agrees = hipRise !== null && hipRise > 0.02 && hFly > hipRise * 0.45 && hFly < hipRise * 2.2;
     r.apexT = samples[ai].t; r.hipRise = hipRise; r.agrees = agrees;
     takeoffTimes.push({ t0: r.fl.t0, landT: r.fl.t1, apexT: samples[ai].t,
@@ -2006,6 +2065,16 @@ function analyzeBurpee(samples, cfg) {
       ["Floor → air transition", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 1.2 ? "explosive ✓" : getUpMed !== null && getUpMed <= 2 ? "acceptable" : "grinding"],
       ["Flight time", flightMed !== null ? `${(flightMed * 1000).toFixed(0)} ms` : "n/a", ""],
       ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100) : "no flight detected"],
+      /* The same clearance bias the Jump tab discloses, because it is the SAME shared
+         threshold and the SAME height function — a mode that stayed silent about the bias
+         would be the two-modes-disagreeing bug wearing a different hat. Burpee jumps are
+         small, so the bound is usually a large share of the height: that is disclosed too. */
+      ["Takeoff clearance line", flightMed !== null
+        ? `${showCm(thrA * 100)} above the floor line · this height is LOW by up to ${showIn(clearanceBiasM(thrA, flightMed) * 100, 1)}`
+        : `${showCm(thrA * 100)} above the floor line`,
+        flightMed !== null
+          ? `identical model to the Jump tab (v₀ = g·t/2, Δ ≈ clearance/v₀), and the same rules apply: an upper bound, about ${Math.round((thrA / (GRAV * flightMed / 2)) * 1000)} ms uncounted at each end of the flight${clearanceBiasM(thrA, flightMed) > (hMed || 0) ? ", larger here than the height itself because burpee jumps are short — treat the flight-time height as a floor, not an estimate" : ""}. Reported, deliberately not applied.`
+          : "no flight was detected, so no flight-time height is being claimed"],
       feat ? ["Jump height (hips actually rose)", feat.hipRise !== null ? showIn(feat.hipRise * 100) : "n/a",
         feat.valid ? `the flight time and the hip rise agree on this jump${hMed === null ? " — the row above only averages chains that passed every rule" : ""}`
           : `disagree: flight time implies ${showIn(feat.hFromFlight * 100)}, hips rose ${showIn((feat.hipRise || 0) * 100)} — a camera problem, not a form problem`] : null
@@ -2400,7 +2469,7 @@ function analyzePushUp(samples, cfg) {
   const done = geom.filter(g => g.compliant).length;
   const supportFrac = measured === "knee" ? 0.55 : 0.72;
   const travelM = Number.isFinite(medDrop) ? medDrop * Lpx / ppm : 0.65;
-  const totalWork = geom.length * cfg.bodyweightKg * 9.81 * supportFrac * travelM;
+  const totalWork = geom.length * cfg.bodyweightKg * GRAV * supportFrac * travelM;
   const minutes = (samples.at(-1).t - samples[0].t) * kT / 60;
   const handOff = med(samples.map(s => (mid(s.pts[LM.L_WRI], s.pts[LM.R_WRI]).x - shoMid(s).x) / Lpx));
 
@@ -3232,7 +3301,7 @@ function hipForceTrace(kT) {
    air time, so the shape can be unit-tested without a browser. Scaled by
    STATURE, never by the athlete's own depth — otherwise a shallow jump would
    be graded against a shallow ideal and always look fine. */
-const jumpCmFromAir = airMs => 9.81 * (airMs / 1000) ** 2 / 8 * 100;
+const jumpCmFromAir = airMs => (flightHeightM(airMs / 1000) ?? 0) * 100;
 function idealForceTemplate() {
   /* % bodyweight: stance 100 → countermovement UNLOAD dip → propulsive peak
      just before takeoff → zero through flight → landing impact → settle */
@@ -3405,7 +3474,7 @@ function movementCurve(rep) {
          derivative of hip position, and a body snapping out of a plank at 20 fps does
          not deliver one — the estimated acceleration curve of a burpee is mostly noise. */
       if (!isChain && k.fps >= 30 && k.aFrames >= 30 && k.medAbsA <= 4) {
-        const raw = inWindow(k.a).map(p => ({ x: p.x, y: (p.y + 9.81) / 9.81 * 100 }))
+        const raw = inWindow(k.a).map(p => ({ x: p.x, y: (p.y + GRAV) / GRAV * 100 }))
           .filter(p => p.y > -60 && p.y < 900);
         if (raw.length >= 18) {
           you = raw; asForce = true;

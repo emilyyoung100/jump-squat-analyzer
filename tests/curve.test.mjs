@@ -30,6 +30,9 @@ const oneLiner = re => {
 };
 
 const body = [
+  oneLiner(/^const GRAV = .*$/m),
+  oneLiner(/^const flightThrM = .*$/m),
+  grab("function flightHeightM("),
   oneLiner(/^const jumpCmFromAir = .*$/m),
   grab("const angDeg"),
   grab("function clipWindow"),

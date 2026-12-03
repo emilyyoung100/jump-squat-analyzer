@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.1" />
+<link rel="stylesheet" href="style.css?v=0.9.2" />
 </head>
 <body>
 <header>
@@ -268,7 +268,16 @@
       <p><b>5. Sub-frame timing.</b> Takeoff and landing are <i>interpolated between</i> frames rather than snapped
       to them, so flight time is resolved to roughly a few milliseconds even on a 30 fps clip. Frame rate still
       matters, though: at 30 fps a 300 ms flight is only ~9 samples, so high-frame-rate (slow-mo) video genuinely
-      improves the read.</p>
+      improves the read. One honest caveat travels with every height: the airborne clock starts when the feet clear a
+       line a few centimetres above the estimated floor and stops when they fall back through it, not at floor contact,
+       so the true flight is longer than the timed one and the reported height reads <i>low</i>. Beside the height the
+       report prints what that line costs — the milliseconds uncounted at each end and the height the same model would
+       give across the full window — and labels it an <b>upper bound</b>: the model assumes the foot crosses the line at
+       the body's takeoff speed, while a foot that swings and rotates crosses it faster, so the real gap is smaller. On
+       a small jump the figure can approach or exceed the height itself, which is the app telling you the flight is near
+       the limit of what flight timing can resolve. The correction is deliberately <b>not</b> applied: it is a model
+       estimate rather than something the video measures, and quietly adding it would damage your session-to-session
+       comparison more than the bias it removed. The graded number stays the conservative one.</p>
 
       <p><b>6. Scores and feedback.</b> The sub-scores and coaching text are <b>hand-written rule thresholds from
       standard coaching practice</b> (e.g. 90–110° knee at the bottom of a countermovement, 170–180° for a rigid
@@ -326,9 +335,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.1 · scoring rules rules-0.9 · height methods A/B + agreement check · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.2 · scoring rules rules-0.9 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.1"></script>
+<script type="module" src="app.js?v=0.9.2"></script>
 </body>
 </html>

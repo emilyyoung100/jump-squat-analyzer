@@ -27,8 +27,8 @@ const LM = {
   L_HIP: 23, R_HIP: 24, L_KNE: 25, R_KNE: 26, L_ANK: 27, R_ANK: 28,
   L_HEE: 29, R_HEE: 30, L_FOO: 31, R_FOO: 32
 };
-const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB)\b/;
-const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)",
+const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB|GRAV|flightThrM)\b/;
+const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)", "function flightHeightM(tFlightSec)", "function clearanceBiasM(thrM, tFlightSec)",
              "function subFrameEdge(samples, trace, a, b, level)", "function bodyScale(samples, heightCm)",
              "function ramp(x, pts)", "function analyzeJump(samples, cfg)",
              "function jumpFeedback(s, m)", "function jumpPerspective(cm, cfg, bench, levelExp)"];
@@ -94,6 +94,10 @@ const cue = (rep, area) => rep.feedback.filter(f => f.area === area);
     Object.entries(rep.subs).filter(([k, v]) => v != null).length >= 4);
   check("withheld: height row says Unavailable", /Unavailable/.test(metric(rep, "Jump height (scored)")[1]),
     metric(rep, "Jump height (scored)")[1]);
+  check("withheld: the clearance row refuses to quote a bias for a flight it never timed",
+    (() => { const r = metric(rep, "Takeoff clearance line");
+      return !!r && !/LOW by up to/.test(r[1]) && /nothing to correct/.test(r[2]); })(),
+    JSON.stringify(metric(rep, "Takeoff clearance line")?.[1]));
   check("withheld: takeoff velocity NOT shown (it scales with the rejected flight)",
     !metric(rep, "Est. takeoff velocity"));
   check("withheld: mean power NOT shown", !metric(rep, "Est. mean power"));

@@ -35,7 +35,7 @@ const LM = {
   L_HIP: 23, R_HIP: 24, L_KNE: 25, R_KNE: 26, L_ANK: 27, R_ANK: 28,
   L_HEE: 29, R_HEE: 30, L_FOO: 31, R_FOO: 32
 };
-const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB)\b/;
+const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB|GRAV|flightThrM)\b/;
 const oneLiner = re => { const m = src.match(re); if (!m) throw new Error("not found: " + re); return m[0]; };
 const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function perFrame(samples, fn)",
              "function bodyScale(samples, heightCm)",
