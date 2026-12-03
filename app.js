@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.8 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.8.9 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -205,6 +205,7 @@ $("fileInput").onchange = async e => {
   lastFile = f;
   srcVideo.src = URL.createObjectURL(f);
   videoName = f.name;
+  clearReviewMarks();   // marks belong to the clip they were taken on
   poseCache = null;
   srcVideo.classList.remove("hidden");
   $("analyzeBtn").disabled = false;
@@ -1132,11 +1133,11 @@ function analyzeJump(samples, cfg) {
   while (i0 > 0 && footUp[i0] > thr) i0--;
   while (i1 < n - 1 && footUp[i1] > thr) i1++;
   // Task 1: the shared sub-frame timer — identical math in every mode that times events
-  const tTakeoff = subFrameEdge(samples, footUp, i0, i0 + 1, thr);
-  const tLand = subFrameEdge(samples, footUp, i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
+  let tTakeoff = subFrameEdge(samples, footUp, i0, i0 + 1, thr);
+  let tLand = subFrameEdge(samples, footUp, i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
   /* slow-mo files are time-stretched: kT = real seconds per file second */
   const kT = cfg.timeScale || 1;
-  const tFlight = Math.max(0, tLand - tTakeoff) * kT;
+  let tFlight = Math.max(0, tLand - tTakeoff) * kT;
   /* Is the flight reading trustworthy? A threshold on foot height is not enough on
      its own: while walking, the feet clear 8 cm on every step, so the "airborne" run
      can cover most of the clip — a real clip reported 1683 ms and then 7814 ms of
@@ -1148,11 +1149,37 @@ function analyzeJump(samples, cfg) {
   const hipRise = Math.max(0, hip[apex] - base);
   const fpsEff = samples.length > 1 ? (samples.length - 1) / (samples.at(-1).t - samples[0].t) : 0;
   const airborneFrac = footUp.filter(h => h > thr).length / n;
-  const hFromFlight = g * tFlight * tFlight / 8;
+  let hFromFlight = g * tFlight * tFlight / 8;
   const agrees = hipRise > 0.02 && hFromFlight > hipRise * 0.45 && hFromFlight < hipRise * 2.2;
-  const flightValid = tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 12 && agrees;
+  /* ── Athlete-confirmed frames (Review-the-frames panel) ───────────────────
+     Broadcast and gym footage defeats the foot-height detector: strides,
+     occlusion and a camera that zooms or pans bury the signal. A human who
+     scrubbed the frames cannot be fooled that way, so a confirmed takeoff and
+     first landing contact OUTRANK the detected ones. A height from a confirmed
+     flight time needs no pixel scale at all — a shaky zoom camera cannot
+     inflate it. The confirmed timestamps flow into every number, graph, clip
+     export and PDF, because ev and the metrics below are built from them.
+     Times are file seconds; kT converts as always. */
+  let manualConfirm = false, plantT = null;
+  if (cfg.manual && Number.isFinite(cfg.manual.takeoffT) && Number.isFinite(cfg.manual.landT) && cfg.manual.landT > cfg.manual.takeoffT + 0.02) {
+    manualConfirm = true;
+    tTakeoff = cfg.manual.takeoffT; tLand = cfg.manual.landT;
+    if (Number.isFinite(cfg.manual.plantT) && cfg.manual.plantT < tTakeoff) plantT = cfg.manual.plantT;
+    i0 = 0; i1 = n - 1;
+    samples.forEach((s, k) => { if (s.t <= tTakeoff) i0 = k; if (s.t < tLand) i1 = k; });
+    let a2 = i0; for (let k = i0; k <= i1; k++) if (hip[k] > hip[a2]) a2 = k;
+    apex = a2;
+    tFlight = Math.max(0, tLand - tTakeoff) * kT;
+    hFromFlight = g * tFlight * tFlight / 8;
+  }
+  /* A confirmed flight skips the hip-rise cross-check (a human verified the
+     feet left the floor) but keeps the plausibility guards — an unconverted
+     slow-motion file still cannot pass as a two-second flight. */
+  const flightValid = manualConfirm
+    ? (tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 8)
+    : (tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 12 && agrees);
   let jumpH, method;
-  if (flightValid) { jumpH = g * tFlight * tFlight / 8; method = "flight time (sub-frame interpolated)"; }
+  if (flightValid) { jumpH = g * tFlight * tFlight / 8; method = manualConfirm ? "flight time (athlete-confirmed takeoff & landing)" : "flight time (sub-frame interpolated)"; }
   else { /* Fallback: how far the hips rose above the STANDING baseline. Measuring from
             the crouch bottom instead adds the whole countermovement depth to the
             "jump height" — a real clip reported 43.8 in when the hips only rose 21 in
@@ -1168,6 +1195,13 @@ function analyzeJump(samples, cfg) {
 
   const at = i => samples[Math.max(0, Math.min(n - 1, i))].pts;
   const cP = at(crouch), tP = at(Math.max(0, i0 - 1)), aP = at(apex);
+  /* landing absorption + how visible the takeoff/landing frames even were —
+     game footage often crops exactly the phase a cue would be about, and a
+     cue about an unseen phase must say OUT OF VIEW instead of guessing. */
+  const lP = at(Math.min(n - 1, i1 + 1));
+  const landKnee = avg([ang(lP[LM.L_ANK], lP[LM.L_KNE], lP[LM.L_HIP]), ang(lP[LM.R_ANK], lP[LM.R_KNE], lP[LM.R_HIP])]);
+  const landVis = Math.min(lP[LM.L_KNE].v ?? 1, lP[LM.L_ANK].v ?? 1);
+  const takeoffVis = Math.min(tP[LM.L_KNE].v ?? 1, tP[LM.L_ANK].v ?? 1, tP[LM.L_HIP].v ?? 1);
   const kneeL = ang(cP[LM.L_ANK], cP[LM.L_KNE], cP[LM.L_HIP]);
   const kneeR = ang(cP[LM.R_ANK], cP[LM.R_KNE], cP[LM.R_HIP]);
   const knee = avg([kneeL, kneeR]);
@@ -1235,8 +1269,15 @@ function analyzeJump(samples, cfg) {
     "Stance width": Math.round(stanceScore)
   };
   const weights = { 0: .28, 1: .15, 2: .15, 3: .12, 4: .12, 5: .12, 6: .06 };
-  let score = 0, wi = 0;
-  for (const k in subs) { score += subs[k] * (weights[wi] ?? .1); wi++; }
+  /* A sub-score that CANNOT be measured in this clip is null, not zero: it is
+     dropped from the composite and its weight folded into the sub-scores that
+     did measure — "not measured" must neither punish nor silently vanish. */
+  function foldScore(s) {
+    let sum = 0, wsum = 0, wi = 0;
+    for (const k in s) { const w = weights[wi++] ?? .1; if (s[k] != null) { sum += s[k] * w; wsum += w; } }
+    return wsum ? sum / wsum : 0;
+  }
+  let score = foldScore(subs);
 
   /* ---------- is this measurement trustworthy at all? ───────────────────────
      Without a flight phase the height is hip displacement only, which a zooming
@@ -1249,7 +1290,10 @@ function analyzeJump(samples, cfg) {
   const riseMax = Math.max(...footUp);
   /* Naming the real reason beats a generic "could not measure". */
   const walking = airborneFrac > 0.45;
-  const whyNoFlight = flightValid ? "" :
+  const whyNoFlight = flightValid ? "" : manualConfirm ? (
+    tFlight > 1.2 ? `the two frames you confirmed span ${(tFlight * 1000).toFixed(0)} ms, which implies ${showCm(hFromFlight * 100, 0)} of rise — not human: if this is slow-motion footage, set "Clip speed" first and mark the frames again; if it is not slow motion, one of the two marks is on the wrong frame` :
+    tFlight < 0.10 ? "the two frames you confirmed are less than 100 ms apart — no jump keeps its feet off the floor that briefly" :
+    `only ${fpsEff.toFixed(0)} frames/s reached this clip — too few frames to check the confirmed events against the footage`) :
     fpsEff < 12 ? `only ${fpsEff.toFixed(0)} frames/s reached this clip, and a flight phase needs at least 12 to be timed at all` :
     riseMax <= 0.02 ? "the tracked feet never rose above the floor line at all" :
     riseMax <= thr ? `the feet rose at most ${(riseMax * 100).toFixed(1)} cm, under the ${(thr * 100).toFixed(1)} cm needed to count as airborne` :
@@ -1266,10 +1310,15 @@ function analyzeJump(samples, cfg) {
     (ankleVis < 0.5 ? ` The ankles were only ${(ankleVis * 100).toFixed(0)}% visible.` : "") +
     ` The ${showIn(jumpCm)} figure is hip displacement only, which camera zoom, camera pan, or the athlete moving toward the lens inflates easily` +
     ` — keep the camera still and framed so the feet stay inside the shot.` +
-    ` Angle and symmetry scores are still valid; the composite score is capped because explosiveness is unmeasured.`;
+    ` Angle and symmetry results are still valid; the overall grade is WITHHELD while jump height is unavailable — scrub the takeoff and landing frames in the Review-the-frames panel under the video (or re-shoot with the camera locked off) to recover it.`;
   if (!heightTrusted) {
-    subs["Explosiveness / jump height"] = Math.min(subs["Explosiveness / jump height"], 40);
-    score = Math.min(score, 62);
+    /* A capped number still reads as a verdict — "62/C" was once handed out on
+       a clip where ZERO flights passed validation. The explosiveness sub-score
+       goes n/a, its weight folds into what was actually measured, and the
+       composite (rep.score) is withheld entirely: no grade on an unverified
+       jump, only the mechanics this clip can genuinely support. */
+    subs["Explosiveness / jump height"] = null;
+    score = foldScore(subs);
   }
 
   /* Task 7 — every feet-off-floor run in the clip is listed and judged on its
@@ -1298,20 +1347,33 @@ function analyzeJump(samples, cfg) {
              cells: [`flight ${(tf * 1000).toFixed(0)} ms`, `height ${showIn(hF * 100)}`, `hip rise ${showIn(rise * 100, 1)}`],
              compliant: !bad.length, why: bad.join(", ") };
   });
+  /* A confirmed flight counts as a passed rep even where the foot-height
+     detector never saw it — and if it detected none, the confirmed window is
+     still listed, so the breakdown and the score can never disagree. */
+  if (manualConfirm && flightValid) {
+    let hit = false;
+    for (const x of jumpReps) if (x.t >= tTakeoff - 0.3 && x.t <= tLand) {
+      x.scored = true; x.compliant = true; x.why = "athlete-confirmed takeoff & landing"; hit = true;
+    }
+    if (!hit) jumpReps.push({ t: tTakeoff, scored: true,
+      cells: [`flight ${(tFlight * 1000).toFixed(0)} ms`, `height ${showIn(hFromFlight * 100)}`, "athlete-confirmed"],
+      compliant: true, why: "athlete-confirmed takeoff & landing" });
+  }
 
   const rep = {
     mode: cfg.sport === "general" ? "Jump squat" : `Jump analysis (${cfg.sport})`,
-    score: Math.round(score), subs, method, caveat,
+    score: heightTrusted ? Math.round(score) : null, subs, method, caveat,
     metrics: [
       ...trimMetrics(),
-      ["Jump height (scored)", showIn(jumpCm), `${showCm(jumpCm)} · via ${method}${heightTrusted ? "" : " · ⚠ unverified"}`],
+      ["Jump height (scored)", heightTrusted ? showIn(jumpCm) : "Unavailable — review takeoff & landing",
+        heightTrusted ? `${showCm(jumpCm)} · via ${method}` : "no validated flight phase — every estimate that needs one (velocity, power, benchmark tier) is withheld until the frames are confirmed in the Review panel"],
       ["Flights detected", String(flights.length),
-        `${jumpReps.filter(x => x.compliant).length} passed validation · the best valid flight was scored${flights.length > 1 ? " · others listed in the breakdown" : ""}`],
+        `${jumpReps.filter(x => x.compliant).length} passed validation${manualConfirm ? " · athlete-confirmed takeoff & landing used for scoring" : " · the best valid flight was scored"}${flights.length > 1 ? " · others listed in the breakdown" : ""}`],
       /* Task 2 — the two estimates are different quantities; name and show both. */
       ["Height A — flight time", hFromFlight > 0.01 ? showIn(hFromFlight * 100) : "n/a",
         flightValid ? `h = g·t²/8 from a ${(tFlight * 1000).toFixed(0)} ms flight, sub-frame interpolated @ ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`
           : `flight read ${(tFlight * 1000).toFixed(0)} ms but was rejected — ${whyNoFlight}`],
-      ["Height B — hip rise (standing→apex)", showIn(hipRise * 100), "pixel-calibrated approximation: needs no flight phase, but camera zoom/pan inflates it"],
+      ["Height B — hip rise (standing→apex)", showIn(hipRise * 100), "context only — pixel-calibrated approximation, NOT the graded jump height; camera zoom/pan inflates it"],
       ["Height A/B agreement check", (hipRise > 0.02 && hFromFlight > 0.01) ? `${(Math.min(hFromFlight, hipRise) / Math.max(hFromFlight, hipRise) * 100).toFixed(0)}%` : "n/a",
         (hipRise > 0.02 && hFromFlight > 0.01) ? (agrees ? "methods agree — height is consistent" : "DISAGREE — timing or scale is wrong; scrub takeoff & landing to inspect") : "only one method had usable data"],
       ["Countermovement depth", showIn(depthCm, 1), `${showCm(depthCm)} · ${parallaxOK ? "clear dip" : "⚠ shallow/no crouch"}`],
@@ -1321,8 +1383,10 @@ function analyzeJump(samples, cfg) {
       ["Extension @ apex (hip/knee)", `${extHip.toFixed(0)}° / ${extKnee.toFixed(0)}°`, ""],
       ["Stance width", showIn(stanceCm, 1), `shoulders ${showIn(shW, 1)}`],
       ["Arm swing travel (L/R)", `${showIn(armL, 1)} / ${showIn(armR, 1)}`, armOverHead ? "full follow-through" : "no overhead follow-through"],
-      ["Est. takeoff velocity", `${(v0 * 2.23694).toFixed(1)} mph`, `${v0.toFixed(2)} m/s`],
-      ["Est. mean power", `${powerW.toFixed(0)} W`, `${wattsPerKg.toFixed(1)} W/kg · ${showLb(cfg.bodyweightKg)} bodyweight`],
+      ...(heightTrusted ? [
+        ["Est. takeoff velocity", `${(v0 * 2.23694).toFixed(1)} mph`, `${v0.toFixed(2)} m/s · from ${method}`],
+        ["Est. mean power", `${powerW.toFixed(0)} W`, `${wattsPerKg.toFixed(1)} W/kg · ${showLb(cfg.bodyweightKg)} bodyweight`],
+      ] : []),   // both SCALE with the flight time — withheld with it when rejected
       ["Leg symmetry", `${legSym.toFixed(0)}%`, ""],
       ["Mass used for power", showLb(mass), `body ${showLb(cfg.bodyweightKg)} + load ${showLb(cfg.loadKg)}`],
       ["Load", cfg.loadKg > 0 ? showLb(cfg.loadKg) : showLb(0), rateRPE],
@@ -1342,10 +1406,13 @@ function analyzeJump(samples, cfg) {
     flightValid, agrees, hipRise, hFromFlight };
   /* Task 5 — event times so each cue can link to the frame it is about. */
   const ev = rep.ev = { crouchT: samples[crouch].t, takeoffT: tTakeoff, landT: tLand, apexT: samples[apex].t };
+  if (plantT !== null) ev.plantT = plantT;   // confirmed final plant — HUD/clip/PDF marker
+  rep.manualUsed = manualConfirm ? { plantT, takeoffT: tTakeoff, landT: tLand } : null;
   if (!heightTrusted) {
     /* The benchmark comparisons are built from the height we just said we cannot
        trust, so they would contradict the warning a line above them. */
     rep.perspective = [
+      { tier: "rule", txt: "Jump height unavailable · Review takeoff and landing — no composite grade is given until a flight phase is validated. Mark the frames in the Review-the-frames panel under the video, or re-shoot as directed below; the mechanics results stand on their own." },
       { tier: "warn", txt: caveat },
       { tier: "info", txt: "Filming fix: lock the camera down (no zoom, no pan), stand far enough back that the feet stay clear of the bottom edge of the frame, and shoot a straight side view. Once the feet are visibly leaving the floor, flight time — and therefore height, velocity and power — become measurable." },
       ...rep.perspective.filter(r => r.tier === "info" && /For the average person/.test(r.txt))
@@ -1353,7 +1420,7 @@ function analyzeJump(samples, cfg) {
   }
   rep.feedback = jumpFeedback(subs, { knee, depthCm, leanTakeoff, headTilt, stanceCm, shW,
     armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport,
-    heightTrusted, ev });
+    heightTrusted, ev, flightValid, manualConfirm, plantT, landKnee, landVis, takeoffVis });
   /* Task 2: when the two height methods disagree, make it an inspectable cue,
      not a footnote — ▶ jumps to takeoff so the user can verify the event frames. */
   if (!flightValid && hipRise > 0.02 && hFromFlight > 0.01 && !agrees)
@@ -1407,14 +1474,24 @@ function jumpFeedback(s, m) {
   const add = (level, area, tip) => F.push({ level, area, tip });
   const sp = { general: "", basketball: " In basketball this is your block/layoff jump.", volleyball: " In volleyball this is your block/spike jump.", soccer: " In soccer this is your header jump.", running: "", weightlifting: "" }[m.cfg_sport] || "";
 
-  // depth
-  if (m.knee > 130) add("bad", "Squat angle", `Your bottom position was shallow (knee ~${m.knee.toFixed(0)}°, only ${showIn(m.depthCm, 1)} of dip). A jump squat should match your competition squat depth — aim for knee angle 90–110°. Deeper = more muscle stretch = more free power. Practice: bodyweight jump squats to a box at parallel.` + sp);
+  /* An approach jump is NOT a jump squat: prescribing 90–110° squat depth and
+     a shoulder-width stance for a spike caught on a moving broadcast camera is
+     guesswork dressed as coaching. Approach mode reports what the set looks
+     like, points at TIMING cues, and says OUT OF VIEW for phases the camera
+     never showed. The depth targets stay where they belong — Jump Squat mode. */
+  const approach = ["basketball", "volleyball", "soccer"].includes(m.cfg_sport);
+  if (approach && (m.takeoffVis ?? 1) < 0.5) add("info", "Takeoff set", "Out of view: the takeoff set was not visible enough in this clip to judge — nothing about the takeoff mechanics is being guessed at from frames the camera did not show.");
+  else if (approach) add("info", "Takeoff set", `Takeoff set: knee ~${m.knee.toFixed(0)}° with ${showIn(m.depthCm, 1)} of dip before push-off. An approach jump sets shallower and faster than a jump squat, so no squat-depth target applies here — the plant, arm and landing cues are what this clip can coach.`);
+  else if (m.knee > 130) add("bad", "Squat angle", `Your bottom position was shallow (knee ~${m.knee.toFixed(0)}°, only ${showIn(m.depthCm, 1)} of dip). A jump squat should match your competition squat depth — aim for knee angle 90–110°. Deeper = more muscle stretch = more free power. Practice: bodyweight jump squats to a box at parallel.` + sp);
   else if (m.knee > 110) add("ok", "Squat angle", `Decent dip (~${m.knee.toFixed(0)}° knee). You'd gain height by getting 10–15° deeper — drive hips between the knees, chest proud.`);
   else if (m.knee >= 60) add("good", "Squat angle", `Excellent countermovement depth (${m.knee.toFixed(0)}° knee, ${showIn(m.depthCm, 1)}). That full stretch-reflex is where effortless height lives.`);
   else add("warn", "Squat angle", `Very deep bottom (${m.knee.toFixed(0)}°). Fine for mobility work, but the ideal jump-squat bottom is 90–110° knee — any deeper and you leak energy out of the hole.`);
 
-  // foot position / stance
-  if (Math.abs(m.stanceCm - m.shW) < 8) add("good", "Foot position", `Stance width (${showIn(m.stanceCm, 1)}) matched your shoulder width — ideal. Keep toes turned out 5–15° and knees tracking over the 2nd–3rd toe.`);
+  // foot position / stance — stance width measured through a zooming,
+  // panning broadcast camera is not evidence; the shoulder-width prescription
+  // belongs to Jump Squat mode, so approach mode stays quiet about it.
+  if (approach) { /* stance prescription skipped — see Takeoff set and plant cues */ }
+  else if (Math.abs(m.stanceCm - m.shW) < 8) add("good", "Foot position", `Stance width (${showIn(m.stanceCm, 1)}) matched your shoulder width — ideal. Keep toes turned out 5–15° and knees tracking over the 2nd–3rd toe.`);
   else if (m.stanceCm > m.shW + 8) add("ok", "Foot position", `Feet were wider than shoulders (${showIn(m.stanceCm, 1)} vs ${showIn(m.shW, 1)}). Narrow toward shoulder width: a wide stance shortens the push-off and reduces vertical force.`);
   else add("ok", "Foot position", `Stance narrower than shoulders (${showIn(m.stanceCm, 1)} vs ${showIn(m.shW, 1)}). Widen to shoulder width, toes slightly out — you'll feel more glute engagement and a stabler takeoff.`);
   add("info", "Foot position", `Single-camera note: toe-out angle isn't reliably visible from ${m.cfg.view || "this"} view; film 45° front-side if you want that checked.`);
@@ -1449,6 +1526,22 @@ function jumpFeedback(s, m) {
 
   if (m.cfg_sport === "weightlifting" || m.cfg.sport === "weightlifting") add("info", "Sport carryover", `For lifting: this same triple-extension pattern IS your clean/snatch second pull. Keep loads in the 30–60% 1RM jump-squat range for velocity, 0–30% for pure jump height.`);
   else if (m.cfg_sport === "running") add("info", "Sport carryover", `For running: your elastic spring is what these build. Keep volume low (3–5 sets × 5 reps), full recovery between sets — you want quality springs, not conditioning. Stiff-legged pogo hops transfer most directly to cadence and economy.`);
+  /* ── Approach-jump phases, in coaching priority order: last-two-steps
+     rhythm → plant timing → arm swing into takeoff → landing. A phase the
+     camera cropped is labeled OUT OF VIEW, never scored blind. Plant numbers
+     only exist once the athlete confirmed the frame in the Review panel. */
+  if (approach) {
+    if (Number.isFinite(m.plantT)) {
+      const stepT = (m.ev.takeoffT - m.plantT) * (m.cfg.timeScale || 1);
+      if (stepT > 0.28) add("warn", "Plant & penultimate step", `From the plant frame you marked to takeoff was ${(stepT * 1000).toFixed(0)} ms — a long final step. That brakes the run instead of springing it: the last step should shorten and quicken into the takeoff, hips staying over the landing leg. Drills: skip hops, approach → reach-over at full speed.`);
+      else if (stepT < 0.07) add("warn", "Plant & penultimate step", `Only ${(stepT * 1000).toFixed(0)} ms between your plant mark and takeoff — either the plant mark sits a frame or two late, or the final step collapsed into the takeoff. Scrub a few frames earlier for first contact; a normal final step spends ~100–200 ms on the ground.`);
+      else add("good", "Plant & penultimate step", `Final contact to takeoff: ${(stepT * 1000).toFixed(0)} ms — a quick, springy plant, which is exactly what converts the approach run into height. Keep the last step shorter and faster than the steps before it.`);
+    } else add("info", "Plant & penultimate step", `Approach rhythm is the biggest single lever on a ${m.cfg_sport === "volleyball" ? "spike/block" : m.cfg_sport === "basketball" ? "layup/block" : "header"} jump: the last two steps drop the hips behind the takeoff leg and shorten ground contact (final plant ~100–200 ms). Mark the FINAL PLANT frame in the Review-the-frames panel and press Analyze again, and this cue becomes a measurement of your frames.`);
+    if ((m.landVis ?? 1) < 0.5) add("info", "Landing", "Out of view: the landing was cropped, obscured, or off the camera's zoom by the time the athlete came down — nothing about it can honestly be measured from this clip.");
+    else if (m.landKnee > 150) add("warn", "Landing", `Landing read nearly stiff-legged (knee ~${m.landKnee.toFixed(0)}°). That stacks the landing force on the joints: land toe-to-heel with soft knees (~120–140°), hips back, chest over the knees. This is the biggest injury lever in approach jumping${sp}`);
+    else if (m.landKnee >= 100) add("good", "Landing", `Soft landing read (knee ~${m.landKnee.toFixed(0)}°): the legs absorbed the drop instead of the ankles and back. Keep knees over toes and resist a knock-knee collapse${sp}`);
+    else add("ok", "Landing", `The landing collapsed deep (knee ~${m.landKnee.toFixed(0)}°). Absorb over ~0.2 s on a bent but controlled knee — if the knees fold past the point shown here, land the next rep taller${sp}`);
+  }
   return F;
 }
 
@@ -3527,9 +3620,18 @@ function movementCurve(rep) {
 
 function renderReport(rep) {
   $("results").classList.remove("hidden");
-  $("scoreBig").textContent = rep.score;
-  $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
-  $("scoreSummary").textContent = `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
+  if (/Jump/.test(rep.mode || "")) { $("reviewPanel").classList.remove("hidden"); paintMarks(); }
+  if (rep.score == null) {
+    /* Lead with what could NOT be measured, and say what happens next — a
+       number on an unverified jump is worse than no number. */
+    $("scoreBig").textContent = "—";
+    $("gradeLabel").textContent = `${rep.mode} · no grade — jump height unavailable`;
+    $("scoreSummary").textContent = `Jump height unavailable · Review takeoff and landing. No validated flight phase was found, so no composite grade is given and every estimate that depends on the rejected measurement (velocity, power, benchmark tier) is withheld. The results below are what this clip still supports — angles and symmetry, each labeled with what it is worth — and the Review-the-frames panel under the video can recover the height by confirming the takeoff and landing frames.`;
+  } else {
+    $("scoreBig").textContent = rep.score;
+    $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
+    $("scoreSummary").textContent = `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
+  }
 
   /* A sub-score can be null — "not measured" is a result, and it is shown as one rather
      than as a zero-length bar that reads like a catastrophic score. */
@@ -3555,7 +3657,7 @@ function renderReport(rep) {
       .filter(x => x.mode === rep.mode && x.file === videoName &&
         provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0)
       .slice(-4);
-    if (prior.length) {
+    if (prior.length && Number.isFinite(rep.score)) {
       const scores = [...prior.map(x => x.score), rep.score];
       const spread = Math.max(...scores) - Math.min(...scores);
       rep.feedback.push({ level: "info", area: "Run stability", t: null,
@@ -3616,7 +3718,37 @@ function renderReport(rep) {
   }).join("");
   $("feedback").querySelectorAll(".seekbtn").forEach(b => b.onclick = () => seekTo(+b.dataset.t));
 
-  saveSession(rep);          // Task 6 — local history with full setup provenance
+  /* Baseline comparison — an athlete's OWN previous attempts of this exact
+     test are the default yardstick; population scales are context, not the
+     verdict. Sessions are compared only when the setup that changes the ruler
+     matches, and only metrics BOTH clips measured are diffed — the rest is
+     left out by statement, never guessed. */
+  try {
+    if (rep.score != null) {
+      const prov0 = currentProv();
+      const prior = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) &&
+        provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0).slice(-5);
+      if (prior.length) {
+        const base = prior.reduce((a, x) => a + x.score, 0) / prior.length;
+        const d = rep.score - base;
+        const movers = [];
+        for (const k of Object.keys(rep.subs)) {
+          const vals = prior.map(x => x.subs ? x.subs[k] : null).filter(Number.isFinite);
+          if (!vals.length || rep.subs[k] == null) continue;
+          const diff = rep.subs[k] - vals.reduce((a, v) => a + v, 0) / vals.length;
+          if (Math.abs(diff) >= 4) movers.push([k, diff]);
+        }
+        movers.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+        const mv = movers.slice(0, 3).map(([k, v]) => `${k} ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(0)}`).join(" · ");
+        rep.baseline = { n: prior.length, score: base, delta: d };
+        rep.feedback.unshift({ level: Math.abs(d) < 5 ? "info" : d > 0 ? "good" : "warn", area: "Your baseline", t: null,
+          tip: `Your own baseline on this test (${prior.length} prior session${prior.length > 1 ? "s" : ""} stored on this device, same setup): composite ${base.toFixed(0)}; this attempt ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). ${mv ? "Biggest measured changes: " + mv + "." : "No sub-score moved by 4+ points — this attempt matches your baseline within measurement noise."} Only sub-scores BOTH the baseline clips and this clip measured are compared; anything the older clips could not measure is left out instead of guessed.` });
+        if (Array.isArray(rep.perspective)) rep.perspective.unshift({ tier: "level",
+          txt: `Against YOUR OWN previous attempts of this test (baseline ${base.toFixed(0)} from ${prior.length} stored session${prior.length > 1 ? "s" : ""} in the same setup): this attempt scores ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). That self-comparison is the default yardstick; the population figures below are context only.` });
+      }
+    }
+  } catch { /* history is optional, the analysis is not */ }
+  if (rep.score != null) saveSession(rep);   // a withheld grade is a NO RESULT — not a 0 dropped into the history
   renderHistory(rep);
 
   $("results").scrollIntoView({ behavior: "smooth" });
@@ -3824,8 +3956,11 @@ $("clipBtn").onclick = async () => {
     ec.fillText(`${lastReport.mode} · app ${APP_VERSION.split(" ")[0]}`, 10 * sc, 17 * sc, W - 150 * sc);
     ec.textAlign = "right"; ec.fillText(t.toFixed(2) + " s", W - 10 * sc, 17 * sc); ec.textAlign = "left";
 
-    /* persistent score card — the rating itself, sized for a phone screen */
-    {
+    /* persistent score card — the rating itself, sized for a phone screen.
+       A withheld grade is never burned in as a red zero: the card only
+       exists when there is a grade, and the honest headline is already
+       printed in the mode banner above. */
+    if (lastReport.score != null) {
       const uc = Math.min(W, H) / 420;                       // card scale from the frame's short side
       const grade = gradeFor(lastReport.score);
       const gLetter = (grade.trim()[0] || "?").toUpperCase();
@@ -3849,7 +3984,7 @@ $("clipBtn").onclick = async () => {
     }
 
     /* event markers: label the frame it happens on (takeoff/landing/apex/crouch) */
-    const NAMES = { takeoffT: "TAKEOFF", landT: "LANDING", apexT: "APEX", crouchT: "BOTTOM" };
+    const NAMES = { takeoffT: "TAKEOFF", landT: "LANDING", apexT: "APEX", crouchT: "BOTTOM", plantT: "PLANT" };
     for (const [k, v] of evs) if (Math.abs(t - v) < 0.12) {
       ec.fillStyle = "rgba(56,189,248,.85)";
       ec.font = `700 ${12 * sc}px system-ui`;
@@ -4162,18 +4297,27 @@ $("pdfBtn").onclick = async () => {
       lastCfg ? `Athlete: ${showLb(lastCfg.bodyweightKg)} bodyweight + ${showLb(lastCfg.loadKg)} load  |  ${showFtIn(lastCfg.heightCm)} tall  |  ${lastCfg.level}  |  ${lastCfg.sport}` : "",
       `Method: ${MODEL_NAME} pose landmarks + rule-based scoring (nothing learns from your videos)  |  app ${APP_VERSION}  |  ${lastCfg?.view ?? "?"} view${lastCfg?.variant && lastCfg.variant !== "auto" ? "  |  position filter: " + lastCfg.variant : ""}`,
       samplesInfo ? `Sampling: ${samplesInfo.frames} poses at ~${samplesInfo.effective} fps (source ${samplesInfo.source || "unknown"} fps)` +
-        (samplesInfo.trim ? `  |  analyzed window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s of dead time cut: ${samplesInfo.trim.how})` : "") : ""
+        (samplesInfo.trim ? `  |  analyzed window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s of dead time cut: ${samplesInfo.trim.how})` : "") : "",
+      r.manualUsed ? `Jump events: athlete-confirmed${r.manualUsed.plantT != null ? `  |  plant ${(+r.manualUsed.plantT).toFixed(3)} s` : ""}  |  takeoff ${(+r.manualUsed.takeoffT).toFixed(3)} s  |  landing ${(+r.manualUsed.landT).toFixed(3)} s (file time — the flight was timed between these frames)` : ""
     ].filter(Boolean)) { doc.text(pdfSafe(m), M, y); y += 4.6; }
 
     /* score card */
     y += 3; need(30);
     setFill([241, 245, 249]); doc.roundedRect(M, y, W - 2 * M, 26, 3, 3, "F");
     setText(ink); doc.setFont("helvetica", "bold"); doc.setFontSize(30);
-    doc.text(String(r.score), M + 6, y + 17.5);
-    doc.setFontSize(12);
-    doc.text(pdfSafe(gradeFor(r.score)), 46, y + 11.5);
-    doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); setText(sub);
-    doc.text(wrap("Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).", W - 2 * M - 36), 46, y + 17);
+    if (r.score == null) {
+      doc.text("—", M + 6, y + 17.5);
+      doc.setFontSize(11);
+      doc.text(pdfSafe("no grade — jump height unavailable"), 46, y + 11.5);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); setText(sub);
+      doc.text(wrap("Jump height unavailable · Review takeoff and landing: no validated flight phase, so no composite grade is given and every estimate that depends on the rejected measurement is withheld. The sub-scores and cues below are what this clip still supports.", W - 2 * M - 36), 46, y + 17);
+    } else {
+      doc.text(String(r.score), M + 6, y + 17.5);
+      doc.setFontSize(12);
+      doc.text(pdfSafe(gradeFor(r.score)), 46, y + 11.5);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); setText(sub);
+      doc.text(wrap("Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).", W - 2 * M - 36), 46, y + 17);
+    }
     y += 32;
 
     /* sub-score bars */
@@ -4184,6 +4328,11 @@ $("pdfBtn").onclick = async () => {
       need(7);
       doc.setFont("helvetica", "normal"); setText(ink);
       doc.text(pdfSafe(k), M, y + 3.6);
+      if (v == null) {
+        doc.setFont("helvetica", "italic"); setText([120, 113, 108]);
+        doc.text("not measured — its weight was folded into the other sub-scores", barX, y + 3.6);
+        y += 7; continue;
+      }
       setFill([226, 232, 240]); doc.roundedRect(barX, y, barW, 4, 2, 2, "F");
       setFill(v >= 80 ? [34, 197, 94] : v >= 60 ? [234, 179, 8] : [239, 68, 68]);
       doc.roundedRect(barX, y, Math.max(4, barW * v / 100), 4, 2, 2, "F");
@@ -4370,6 +4519,41 @@ window.__jl = {
   findWindow, bodyScale
 };
 
+/* ── Review-the-frames panel — athlete-confirmed jump events (game footage) ─
+   A shaky or zooming broadcast camera fools the automatic foot-height
+   detector; a human scrubbing the frames does not. Marks taken here ride into
+   analyzeJump as cfg.manual and OUTRANK detection: the confirmed timestamps
+   then flow into the score, the rep table, the graphs, the clip export and
+   the PDF alike, so the app and the report can never disagree about which
+   frames the flight was timed between. */
+const reviewMarks = { plantT: null, takeoffT: null, landT: null };
+function clearReviewMarks() { reviewMarks.plantT = reviewMarks.takeoffT = reviewMarks.landT = null; paintMarks(); }
+function paintMarks() {
+  const fmt = v => v == null ? "—" : v.toFixed(3) + " s";
+  $("markPlantBtn").textContent = `👣 plant: ${fmt(reviewMarks.plantT)}`;
+  $("markTakeBtn").textContent = `▲ takeoff: ${fmt(reviewMarks.takeoffT)}`;
+  $("markLandBtn").textContent = `▼ landing: ${fmt(reviewMarks.landT)}`;
+  const e = $("reviewEcho");
+  if (!e) return;
+  e.textContent = reviewMarks.takeoffT != null && reviewMarks.landT != null
+    ? `Takeoff ${reviewMarks.takeoffT.toFixed(3)} s → landing ${reviewMarks.landT.toFixed(3)} s = ${((reviewMarks.landT - reviewMarks.takeoffT) * 1000).toFixed(0)} ms of flight in file time. Press ▶ Analyze again to re-score with these marks — the run reuses the pose data already tracked, so it takes a second.`
+    : "Scrub or step the player above to a frame, then press a mark button. Once takeoff AND landing are marked, press ▶ Analyze again — it reuses the pose data already tracked and re-scores on your frames.";
+}
+function frameStep(dt) {
+  const fps = (samplesInfo && samplesInfo.effective) || Math.min(60, +($("fpsSel").value) || 30);
+  srcVideo.pause();
+  srcVideo.currentTime = Math.max(0, Math.min((srcVideo.duration || 1e9) - 1e-3, srcVideo.currentTime + dt / fps));
+  try { drawOverlayAt(srcVideo.currentTime); } catch { /* overlay before the first analysis — the video picture steps alone */ }
+}
+function frameEcho() { const e = $("frameEcho"); if (e) e.textContent = srcVideo.currentTime.toFixed(3) + " s"; }
+$("stepBackBtn").onclick = () => frameStep(-1);
+$("stepFwdBtn").onclick = () => frameStep(1);
+$("markPlantBtn").onclick = () => { reviewMarks.plantT = srcVideo.currentTime; frameEcho(); paintMarks(); };
+$("markTakeBtn").onclick = () => { reviewMarks.takeoffT = srcVideo.currentTime; frameEcho(); paintMarks(); };
+$("markLandBtn").onclick = () => { reviewMarks.landT = srcVideo.currentTime; frameEcho(); paintMarks(); };
+$("clearMarksBtn").onclick = clearReviewMarks;
+srcVideo.addEventListener("seeked", frameEcho);
+
 $("analyzeBtn").onclick = async () => {
   if (running) return;              // two passes interleaving random seeks wreck both
   running = true;
@@ -4391,7 +4575,9 @@ $("analyzeBtn").onclick = async () => {
       view: $("view").value,
       variant: (activeTab === "burpee" ? $("burpeeVariant").value : $("pushupVariant").value) || "auto",   // push-up position filter (Push-Up and Burpee tabs)
       squatProtocol: $("squatProtocol").value || "normal",   // squat protocol filter
-      timeScale: 1 / (+($("clipSpeed").value) || 1)   // real seconds per file second
+      timeScale: 1 / (+($("clipSpeed").value) || 1),   // real seconds per file second
+      manual: reviewMarks.takeoffT != null && reviewMarks.landT != null
+        ? { plantT: reviewMarks.plantT, takeoffT: reviewMarks.takeoffT, landT: reviewMarks.landT } : null   // Review-panel confirmed frames
     };
     const aMode = activeTab === "pushup" ? "pushup" : activeTab === "squat" ? "squat" : activeTab === "burpee" ? "burpee" : "jump";
     /* Same video + same capture settings = same pose data, reused. Anything

@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.8.8" />
+<link rel="stylesheet" href="style.css?v=0.8.9" />
 </head>
 <body>
 <header>
@@ -78,6 +78,22 @@
     <div id="videoWrap">
       <video id="srcVideo" class="hidden" controls muted playsinline></video>
       <canvas id="overlay" class="hidden"></canvas>
+    </div>
+    <div id="reviewPanel" class="hidden">
+      <h3>Review the frames — confirm the jump (game &amp; broadcast footage)</h3>
+      <p class="note">Zooming, panning or shaky cameras can fool the automatic takeoff/landing detection. Scrub (or step frame by frame) to the exact frames and confirm them yourself — a human-confirmed takeoff and first landing contact outrank the detected ones, and the jump height is then timed from the flight alone, which no pixel scale can inflate.</p>
+      <div class="run-row">
+        <button id="stepBackBtn" class="btn ghost" title="Step back one analyzed frame">⏴ frame</button>
+        <span id="frameEcho" class="echo">0.000 s</span>
+        <button id="stepFwdBtn" class="btn ghost" title="Step forward one analyzed frame">frame ⏵</button>
+      </div>
+      <div class="run-row">
+        <button id="markPlantBtn" class="btn ghost">👣 plant: —</button>
+        <button id="markTakeBtn" class="btn ghost">▲ takeoff: —</button>
+        <button id="markLandBtn" class="btn ghost">▼ landing: —</button>
+        <button id="clearMarksBtn" class="btn ghost">Clear marks</button>
+      </div>
+      <p id="reviewEcho" class="note">Marks use the player's current position. Once takeoff AND landing are marked, press ▶ Analyze again — it reuses the pose data already tracked and re-scores on your frames.</p>
     </div>
     <div id="camWrap" class="hidden">
       <video id="camVideo" autoplay muted playsinline></video>
@@ -311,6 +327,6 @@
   <span class="build">build v0.7 · named height methods A/B + agreement check · cue→frame evidence seeking · local session history · inputs lb &amp; ft/in · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.8.8"></script>
+<script type="module" src="app.js?v=0.8.9"></script>
 </body>
 </html>

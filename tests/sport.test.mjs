@@ -1,0 +1,173 @@
+/* Regression tests for the SPORT / game-footage jump path (feedback round of
+   2026-12-02): withheld grades, athlete-confirmed frames, approach-mode cues.
+   Run:  node tests/sport.test.mjs   (exits non-zero on any failure)
+
+   Same honest bridge as the other suites: the shipped functions are lifted
+   out of app.js by source text, so the tests exercise the real analyzer. */
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const src = readFileSync(join(here, "..", "app.js"), "utf8");
+
+function grab(sig) {
+  const start = src.indexOf(sig);
+  if (start < 0) throw new Error("not found: " + sig);
+  let i = src.indexOf("{", start), depth = 0;
+  for (; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") { depth--; if (!depth) return src.slice(start, i + 1); }
+  }
+  throw new Error("unbalanced: " + sig);
+}
+
+const LM = {
+  NOSE: 0, L_EAR: 7, R_EAR: 8, L_SHO: 11, R_SHO: 12, L_ELB: 13, R_ELB: 14, L_WRI: 15, R_WRI: 16,
+  L_HIP: 23, R_HIP: 24, L_KNE: 25, R_KNE: 26, L_ANK: 27, R_ANK: 28,
+  L_HEE: 29, R_HEE: 30, L_FOO: 31, R_FOO: 32
+};
+const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB)\b/;
+const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)",
+             "function subFrameEdge(samples, trace, a, b, level)", "function bodyScale(samples, heightCm)",
+             "function ramp(x, pts)", "function analyzeJump(samples, cfg)",
+             "function jumpFeedback(s, m)", "function jumpPerspective(cm, cfg, bench, levelExp)"];
+const body = [
+  ...src.split("\n").filter(l => CONSTANTS.test(l)),
+  grab("const SPORT_BENCH = {"),
+  ...FNS.map(grab),
+  "return { analyzeJump };"
+].join("\n");
+const { analyzeJump } = new Function("LM", "trimMetrics", "showIn", "showCm",
+  "clamp01", "cmToIn", "showLb", "samplesInfo", "MODEL_NAME", "srcVideo", '"use strict";' + body)
+  (LM, () => [], (cm, d = 1) => (cm / 2.54).toFixed(d) + " in", cm => cm.toFixed(1) + " cm",
+   x => Math.max(0, Math.min(1, x)), cm => cm / 2.54, kg => (kg * 2.205).toFixed(0) + " lb",
+   null, "test-model", { videoWidth: 640, videoHeight: 480 });
+
+let fails = 0;
+const check = (name, ok, extra = "") => {
+  console.log(`${ok ? "PASS " : "FAIL "} ${name}${extra ? "  " + extra : ""}`);
+  if (!ok) fails++;
+};
+
+/* ---- synthetic skeleton: feet can LIFT, knees can bend, visibility set ---- */
+const P = (x, y, v = 1) => ({ x, y, v });
+function pose(hipY, footLift, kneeBend, ankVis = 1) {
+  const p = Array.from({ length: 33 }, () => P(0, 0));
+  const shoY = hipY - 120, ankY = 280 - footLift;
+  p[LM.NOSE] = P(100, shoY - 30);
+  p[LM.L_EAR] = P(96, shoY - 28); p[LM.R_EAR] = P(104, shoY - 28);
+  p[LM.L_SHO] = P(98, shoY); p[LM.R_SHO] = P(102, shoY);
+  p[LM.L_ELB] = P(96, shoY + 40); p[LM.R_ELB] = P(104, shoY + 40);
+  p[LM.L_WRI] = P(94, shoY + 78); p[LM.R_WRI] = P(106, shoY + 78);
+  p[LM.L_HIP] = P(98, hipY); p[LM.R_HIP] = P(102, hipY);
+  p[LM.L_KNE] = P(98 + kneeBend, (hipY + ankY) / 2); p[LM.R_KNE] = P(102 + kneeBend, (hipY + ankY) / 2);
+  p[LM.L_ANK] = P(98, ankY, ankVis); p[LM.R_ANK] = P(102, ankY, ankVis);
+  p[LM.L_HEE] = P(94, ankY + 6, ankVis); p[LM.R_HEE] = P(106, ankY + 6, ankVis);
+  p[LM.L_FOO] = P(112, ankY + 4, ankVis); p[LM.R_FOO] = P(118, ankY + 4, ankVis);
+  return p;
+}
+/* "Game footage": the tracker's floor line follows the drifting camera, feet
+   read near the floor line the whole clip and the hips barely move — the
+   classic broadcast artifact. No automatic method can honestly call a jump. */
+function gameClip(fps = 30) {
+  const out = [];
+  for (let t = 0; t < 3.0; t += 1 / fps)
+    out.push({ t, pts: pose(t > 0.5 && t < 2.3 ? 190 : 200, t > 0.5 && t < 2.3 ? 60 : 0, 0) });
+  return out;
+}
+const CFG = sport => ({
+  bodyweightKg: 75, loadKg: 0, level: "recreational", heightCm: 175,
+  sport, view: "side", timeScale: 1
+});
+const metric = (rep, k) => rep.metrics.find(m => m[0] === k);
+const cue = (rep, area) => rep.feedback.filter(f => f.area === area);
+
+/* 1 ── NO validated flight ⇒ NO composite grade (feedback #1: a clip where
+      zero flights passed validation must never print "62/100 (C)"). */
+{
+  const rep = analyzeJump(gameClip(), CFG("basketball"));
+  check("withheld: composite score is null, not a capped number", rep.score === null, String(rep.score));
+  check("withheld: explosiveness sub-score is n/a (null), not a low score",
+    rep.subs["Explosiveness / jump height"] === null, String(rep.subs["Explosiveness / jump height"]));
+  check("withheld: other sub-scores still measured",
+    Object.entries(rep.subs).filter(([k, v]) => v != null).length >= 4);
+  check("withheld: height row says Unavailable", /Unavailable/.test(metric(rep, "Jump height (scored)")[1]),
+    metric(rep, "Jump height (scored)")[1]);
+  check("withheld: takeoff velocity NOT shown (it scales with the rejected flight)",
+    !metric(rep, "Est. takeoff velocity"));
+  check("withheld: mean power NOT shown", !metric(rep, "Est. mean power"));
+  check("withheld: perspective LEADS with the review instruction",
+    rep.perspective[0].tier === "rule" && /Review takeoff and landing/i.test(rep.perspective[0].txt));
+  check("withheld: hip rise stays labeled context, never a scored height",
+    /context only/i.test(metric(rep, "Height B — hip rise (standing→apex)")[2] || ""));
+  /* and the jump-squat prescription is untouched in the un-graded report */
+  check("withheld: depth prescription still belongs to the non-approach mode",
+    cue(rep, "Squat angle").length === 0, "approach mode must not prescribe squat depth");
+}
+
+/* 2 ── Athlete-confirmed frames RECOVER the measurement (feedback #2): the
+      same hopeless clip becomes gradeable once a human marks takeoff+landing. */
+{
+  const cfg = { ...CFG("general"), manual: { plantT: 0.7, takeoffT: 0.9, landT: 1.2 } };
+  const rep = analyzeJump(gameClip(), cfg);
+  check("confirmed: clip is gradeable again", Number.isFinite(rep.score), String(rep.score));
+  check("confirmed: method names the human", /athlete-confirmed/.test(rep.method), rep.method);
+  check("confirmed: height = g·t²/8 from the marked 300 ms flight",
+    Math.abs(metric(rep, "Jump height (scored)")[2].indexOf("11.0 cm") ) < 1 ||
+    /11\.0 cm/.test(metric(rep, "Jump height (scored)")[2]), metric(rep, "Jump height (scored)")[2]);
+  check("confirmed: velocity and power are back", !!metric(rep, "Est. takeoff velocity") && !!metric(rep, "Est. mean power"));
+  check("confirmed: ev timestamps ARE the marks (app+PDF+clip export agree)",
+    rep.ev.takeoffT === 0.9 && rep.ev.landT === 1.2 && rep.ev.plantT === 0.7,
+    JSON.stringify(rep.ev));
+  check("confirmed: manualUsed provenance shipped with the report",
+    rep.manualUsed && rep.manualUsed.takeoffT === 0.9);
+  check("confirmed: the rep breakdown lists the confirmed flight",
+    rep.reps.length === 1 && rep.reps[0].compliant && /athlete-confirmed/.test(rep.reps[0].why),
+    JSON.stringify(rep.reps[0] || {}));
+  check("confirmed: no rule-line (it measured)", rep.perspective[0].tier !== "rule");
+}
+
+/* 3 ── A confirmed but IMPOSSIBLE window is still rejected, with a reason the
+      athlete can act on (slow-mo unconverted / wrong frame). */
+{
+  const rep = analyzeJump(gameClip(), { ...CFG("general"), manual: { takeoffT: 0.6, landT: 2.2 } });
+  check("bogus marks: grade stays withheld", rep.score === null);
+  check("bogus marks: the reason names the two marks, not the detector",
+    /two frames you confirmed/.test(rep.caveat), (rep.caveat || "").slice(0, 120));
+}
+
+/* 4 ── Approach mode cues (feedback #3): last-two-steps/plant, arm, landing —
+      no squat-depth or stance prescription from a broadcast camera. */
+{
+  const cfg = { ...CFG("basketball"), manual: { plantT: 0.7, takeoffT: 0.9, landT: 1.2 } };
+  const rep = analyzeJump(gameClip(), cfg);
+  check("approach: plant cue measured from the marked frames",
+    cue(rep, "Plant & penultimate step").length === 1 &&
+    /200 ms|quick, springy|final contact/i.test(cue(rep, "Plant & penultimate step")[0].tip),
+    (cue(rep, "Plant & penultimate step")[0] || {}).tip || "MISSING");
+  check("approach: landing cue exists", cue(rep, "Landing").length === 1);
+  check("approach: takeoff set reported, never prescribed", cue(rep, "Takeoff set").length === 1);
+  check("approach: no squat-depth target anywhere in the cues",
+    !rep.feedback.some(f => /90[–-]110|competition squat depth/i.test(f.tip)));
+  check("approach: no shoulder-width stance prescription",
+    !rep.feedback.some(f => f.area === "Foot position" && /shoulder width/i.test(f.tip)));
+  check("approach: arm cue still present (it is measurable)",
+    cue(rep, "Arm distribution").length >= 1);
+  /* without a plant mark the cue becomes the honest "mark the frame" version */
+  const rep2 = analyzeJump(gameClip(), { ...CFG("volleyball"), manual: { takeoffT: 0.9, landT: 1.2 } });
+  check("approach: no plant mark ⇒ cue asks for the mark, not a fake number",
+    cue(rep2, "Plant & penultimate step").length === 1 &&
+    /Review-the-frames/i.test(cue(rep2, "Plant & penultimate step")[0].tip));
+}
+
+/* 5 ── Jump Squat mode (sport=general) keeps its depth/stance prescriptions —
+      approach filtering must not leak into the gym tab. */
+{
+  const rep = analyzeJump(gameClip(), CFG("general"));
+  check("jump-squat: depth prescription preserved for the gym tab",
+    cue(rep, "Squat angle").length >= 1);
+}
+
+console.log(fails ? `\n${fails} sport-mode check(s) FAILED` : "\nall sport-mode checks passed");
+process.exit(fails ? 1 : 0);
