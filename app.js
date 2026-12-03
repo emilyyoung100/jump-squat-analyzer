@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.7 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.8.8 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -2708,11 +2708,28 @@ function ticksFor(lo, hi, want = 5) {
 }
 function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)), yFmt = v => String(Math.round(v)),
                        series, legend, yMin, yMax, xTicks, yTicks, zeroLine }) {
-  const cw = 1000, chh = 580, L = 96, R = 30, T = legend ? 86 : 62, B = 92;
+  const cw = 1000, chh = 580, L = 96, R = 30, B = 92;
   const c = document.createElement("canvas");
   c.width = cw; c.height = chh;
   const g = c.getContext("2d");
   g.fillStyle = "#ffffff"; g.fillRect(0, 0, cw, chh);
+  /* legend wrapping: measure each entry, pack into rows that fit the plot width. The top
+     margin grows only when a chart needs a second row, so every existing single-row chart
+     (jump, squat, burpee) is pixel-identical to before (T stays 86). */
+  const LEG_FONT = "500 19px system-ui, sans-serif";
+  const legendRows = [];
+  if (legend && legend.length) {
+    g.font = LEG_FONT;
+    const maxW = cw - L - R;
+    let row = [], used = 0;
+    for (const lg of legend) {
+      const w = 34 + g.measureText(lg.label).width + 26;
+      if (used + w > maxW && row.length) { legendRows.push(row); row = []; used = 0; }
+      row.push(lg); used += w;
+    }
+    if (row.length) legendRows.push(row);
+  }
+  const T = !legend || !legendRows.length ? 62 : (legendRows.length <= 1 ? 86 : 56 + legendRows.length * 30);
   const all = series.flatMap(s => s.pts).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
   if (all.length < 2) return null;
   let x0 = Math.min(...all.map(p => p.x)), x1 = Math.max(...all.map(p => p.x));
@@ -2743,13 +2760,16 @@ function chartCanvas({ title, xLabel, yLabel, xFmt = v => String(+v.toFixed(1)),
   g.textAlign = "center"; g.fillText(xLabel, (L + cw - R) / 2, chh - 22);
   g.save(); g.translate(30, (T + chh - B) / 2); g.rotate(-Math.PI / 2); g.fillText(yLabel, 0, 0); g.restore();
   if (legend) {
-    let lx = L; g.font = "500 19px system-ui, sans-serif"; g.textAlign = "left";
-    for (const lg of legend) {
-      g.fillStyle = lg.color; g.beginPath(); g.arc(lx + 9, T - 26, 8, 0, 7); g.fill();
-      g.fillStyle = "#334155"; g.fillText(lg.label, lx + 24, T - 19);
-      lx += 34 + g.measureText(lg.label).width + 26;
-      if (lx > cw - 160) break;
-    }
+    g.font = LEG_FONT; g.textAlign = "left";
+    legendRows.forEach((row, ri) => {
+      let lx = L;
+      const dy = (legendRows.length - 1 - ri) * 30;   // last row keeps the original T-26/T-19
+      for (const lg of row) {
+        g.fillStyle = lg.color; g.beginPath(); g.arc(lx + 9, T - 26 - dy, 8, 0, 7); g.fill();
+        g.fillStyle = "#334155"; g.fillText(lg.label, lx + 24, T - 19 - dy);
+        lx += 34 + g.measureText(lg.label).width + 26;
+      }
+    });
   }
   for (const s of series) {
     g.strokeStyle = s.color; g.fillStyle = s.color; g.lineWidth = s.dash ? 4 : 4.5;
@@ -2887,8 +2907,8 @@ function pushFigures(rep, kT) {
   const chordPts = per.map((g, i) => ({ x: i + 1, y: g.chord }));
   const brkPts = per.map((g, i) => ({ x: i + 1, y: g.brk }));
   const vals = [...chordPts, ...brkPts].map(p => p.y);
-  const yLo = Math.min(-rule.pikeMax, ...vals) - 2;
-  const yHi = Math.max(rule.sagMax, rule.breakAllow, ...vals) + 2;
+  const yLo = Math.min(-rule.pikeMax, -rule.chordMax, ...vals) - 2;
+  const yHi = Math.max(rule.sagMax, rule.chordMax, rule.breakAllow, ...vals) + 2;
   const cLine = chartCanvas({
     title: "Body line at each rep \u2014 signed chord offset and break angle",
     xLabel: "repetition, in order", yLabel: "degrees (signed: + sag / \u2212 pike)",
@@ -2897,18 +2917,23 @@ function pushFigures(rep, kT) {
     series: [{ color: "#2563eb", pts: chordPts, dots: true },
              { color: "#64748b", dash: [4, 6], pts: brkPts, dots: true },
              { color: "#d97706", pts: [{ x: 0.6, y: rule.sagMax }, { x: per.length + 0.4, y: rule.sagMax }] },
-             { color: "#d97706", pts: [{ x: 0.6, y: -rule.pikeMax }, { x: per.length + 0.4, y: -rule.pikeMax }] }],
+             { color: "#d97706", pts: [{ x: 0.6, y: -rule.pikeMax }, { x: per.length + 0.4, y: -rule.pikeMax }] },
+              { color: "rgba(217,119,6,0.45)", dash: [3, 5], pts: [{ x: 0.6, y: rule.chordMax }, { x: per.length + 0.4, y: rule.chordMax }] },
+              { color: "rgba(217,119,6,0.45)", dash: [3, 5], pts: [{ x: 0.6, y: -rule.chordMax }, { x: per.length + 0.4, y: -rule.chordMax }] },
+              { color: "#a8a29e", dash: [2, 7], pts: [{ x: 0.6, y: rule.breakAllow }, { x: per.length + 0.4, y: rule.breakAllow }] }],
     legend: [{ label: "chord offset (signed)", color: "#2563eb" },
-             { label: "break angle at the hip (smoothness only \u2014 not a gate)", color: "#64748b" },
-             { label: `rule: \u00b1${rule.sagMax}\u00b0 / \u00b1${rule.pikeMax}\u00b0`, color: "#d97706" }]
+             { label: "break angle \u00b7 not a gate", color: "#64748b" },
+             { label: `gates +${rule.sagMax}\u00b0 / \u2212${rule.pikeMax}\u00b0 \u00b7 ceiling \u00b1${rule.chordMax}\u00b0`, color: "#d97706" },
+             { label: `break allowance ${rule.breakAllow}\u00b0`, color: "#a8a29e" }]
   });
   const capLine =
     `Blue = the CHORD OFFSET at each rep's bottom: the hip's vertical distance from the shoulder\u2192${gm.support || "support"} line, written as an angle ` +
     `(atan of that distance over body length), signed so the two faults the method separates stay separate \u2014 positive is a SAG (hip below the line), ` +
-    `negative a PIKE (hip above it). A straight body reads zero on the dashed grey line. Amber = \u00b1${rule.sagMax}\u00b0 sag and \u00b1${rule.pikeMax}\u00b0 pike, ` +
-    `the signed limits that gate a rep, plus a ${rule.chordMax}\u00b0 unsigned ceiling; blue outside that pair is what put the \u2717 on that row of the breakdown. ` +
-    `Slate = the BREAK angle at the hip (a straight body also reads 0\u00b0 here), shown because the method scores it in smoothness with a ${rule.breakAllow}\u00b0 ` +
-    `allowance \u2014 note that it does NOT gate a rep, so a tall slate point with a small blue point is a legal rep that was merely untidy. Both measures are ` +
+    `negative a PIKE (hip above it). A straight body reads zero on the dashed grey line. Amber = the +${rule.sagMax}\u00b0 sag and \u2212${rule.pikeMax}\u00b0 pike ` +
+    `GATES, and the faint amber pair the ${rule.chordMax}\u00b0 unsigned CEILING: a blue point outside the gates is what put the \u2717 on that row of the ` +
+    `breakdown. Slate = the BREAK angle at the hip \u2014 the angle between the shoulder\u2192hip and hip\u2192support segments, so a straight body reads 0\u00b0 ` +
+    `whatever the camera angle. The pale dotted line is its ${rule.breakAllow}\u00b0 allowance, and only the amount PAST that line feeds smoothness; the ` +
+    `break angle does NOT gate a rep, so a tall slate point with a small blue point is a legal rep that was merely untidy. Both measures are ` +
     `ratios of the ${gm.scaleName || "shoulder-to-support distance"} in the frame, so neither depends on how far the camera stood.`;
 
   if (!cElbow && !cLine) { curveDiag.reason = "push-up graphs: chart could not be drawn from this data"; return null; }
@@ -4455,7 +4480,7 @@ initHeightSelects();
    render. Safe to ignore in normal use. */
 window.JumpLab = {
   version: APP_VERSION,
-  movementCurve, hipForceTrace, hipKinematics, chartCanvas, bodyScale, curveDiag,
+  movementCurve, hipForceTrace, hipKinematics, chartCanvas, bodyScale, curveDiag, pushFigures,
   get samples() { return samples; },
   get samplesInfo() { return samplesInfo; },
   get lastCfg() { return lastCfg; },
