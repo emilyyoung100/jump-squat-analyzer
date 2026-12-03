@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.8.9 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.9.0 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -3626,7 +3626,17 @@ function renderReport(rep) {
        number on an unverified jump is worse than no number. */
     $("scoreBig").textContent = "—";
     $("gradeLabel").textContent = `${rep.mode} · no grade — jump height unavailable`;
-    $("scoreSummary").textContent = `Jump height unavailable · Review takeoff and landing. No validated flight phase was found, so no composite grade is given and every estimate that depends on the rejected measurement (velocity, power, benchmark tier) is withheld. The results below are what this clip still supports — angles and symmetry, each labeled with what it is worth — and the Review-the-frames panel under the video can recover the height by confirming the takeoff and landing frames.`;
+    /* The withheld grade must come with its own way out, right here at the
+       headline — a paragraph telling you about a panel you have to find
+       yourself is a dead end half the time. */
+    $("scoreSummary").innerHTML = `Jump height unavailable · Review takeoff and landing. No validated flight phase was found, so no composite grade is given and every estimate that depends on the rejected measurement (velocity, power, benchmark tier) is withheld. The results below are what this clip still supports — angles and symmetry, each labeled with what it is worth.
+      <div class="run-row" style="margin-top:8px"><button class="btn warn" id-goReview>🎯 Confirm takeoff &amp; landing to get a grade</button>
+      <span class="note">Two marked frames are enough: the height is then timed between them alone.</span></div>`;
+    $("scoreSummary").querySelector("[id-goReview]").onclick = () => {
+      $("reviewPanel").classList.remove("hidden");
+      $("reviewPanel").scrollIntoView({ behavior: "smooth", block: "center" });
+      status("Step to the frame where the feet LEAVE the floor → press ▲ takeoff. Then the first frame the foot is back down → ▼ landing. Then press ▶ Analyze again — it reuses the pose data and re-scores in seconds.");
+    };
   } else {
     $("scoreBig").textContent = rep.score;
     $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
