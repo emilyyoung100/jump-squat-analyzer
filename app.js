@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.0 · 2026-12-02";               // bump when rules/thresholds change, so saved sessions stay comparable
+const APP_VERSION = "0.9.1 · 2026-12-03";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1397,6 +1397,9 @@ function analyzeJump(samples, cfg) {
     ]
   };
 
+  /* Why there is no grade, in the report's own words, carried on the report so the
+     saved session record can say the same thing the screen says. */
+  rep.noGrade = heightTrusted ? null : whyNoFlight;
   rep.perspective = jumpPerspective(jumpCm, cfg, bench, levelExp);
   /* The movement-curve graph has to be drawn on the SAME yardstick the score
      uses, or the picture and the numbers disagree: hipHm is hip height above
@@ -2688,6 +2691,96 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    filter, calibration, fps, model & app version) so a later comparison
    can disclose when the sessions were NOT equivalent.
 ========================================================= */
+/* ── What a score is worth comparing to ────────────────────────────────────────
+   The scoring rule set gets its OWN version, separate from the app build. What makes
+   one score comparable to another is the thresholds, weights, bands and pass rules
+   behind it, and those can change while the code around them does not — or the other
+   way round: 0.9.0 changed how honesty was displayed without touching a single
+   threshold, which a "rules changed?" question would have answered wrong. Stored as
+   prov.rules with every session and REQUIRED to match before two scores are compared,
+   so "the score dropped 12 points" can never silently mean "the ruler changed". */
+const RULES_VERSION = "rules-0.9";
+
+/* The footer build line used to be typed by hand and drifted two releases behind the
+   code — enough to make a shipped change look unshipped. Written from APP_VERSION now,
+   so it cannot go stale again. */
+{
+  const buildLine = document.querySelector("footer .build");
+  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} · height methods A/B + agreement check · athlete-confirmed takeoff/landing · cue→frame evidence · local history + CSV record · sampling to 240 fps · auto-trim ✂`;
+}
+
+/* A deliberately COARSE device/browser tag. The verification plan asks for the same
+   clips to be run on several devices and browsers, and two sessions should not compare
+   as equivalent when the decoder behind them differs; a finer fingerprint would change
+   on every browser update and make nothing comparable. */
+function deviceTag() {
+  try {
+    const ua = navigator.userAgent || "";
+    const br = /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\//.test(ua) ? "Firefox"
+      : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "browser";
+    const os = /iPhone|iPad|iPod/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android"
+      : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : "?";
+    return `${br}/${os}`;
+  } catch { return "?"; }
+}
+
+/* Calendar day of a stored session, in local time. Old records only carry `id` (epoch
+   ms) and a locale-formatted `date` string, so the id is what makes them groupable. */
+function sessionDay(x) {
+  const d = new Date(x?.day ? Date.parse(x.day + "T12:00:00") : (x?.id ?? Date.now()));
+  if (!Number.isFinite(+d)) return "?";
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/* A provenance difference that came from the app itself, not from the athlete, the
+   camera or the clip. */
+const isBuildDiff = d => /^app version: |^scoring rules: /.test(d);
+
+/* Repeat-day repeatability — the workbook's acceptance check is that change labels
+   "reflect measured repeatability", so the yardstick is measured rather than assumed:
+   this athlete's own graded attempts of the SAME test in the SAME setup, on different
+   calendar days. Typical error (TE) is the within-subject SD of those scores; two
+   measurements of the same thing differ by up to 1.96·√2·TE with 95% probability, so
+   that product is the smallest change worth believing (smallest detectable change).
+   Returns null-ish fields until at least two DAYS exist — one day of repeats measures
+   re-run noise, which Run stability already reports separately. */
+function repeatability(sessions, mode, prov0, current) {
+  const kept = [];
+  for (const x of sessions || []) {
+    if (x.mode !== mode || !Number.isFinite(x.score)) continue;
+    if (provDiffs(x.prov, prov0).filter(d => !isBuildDiff(d)).length) continue;   // a different ruler, not a repeat
+    kept.push({ score: x.score, day: sessionDay(x) });
+  }
+  if (Number.isFinite(current)) kept.push({ score: current, day: sessionDay({}) });
+  const scores = kept.map(k => k.score), days = new Set(kept.map(k => k.day));
+  if (scores.length < 2 || days.size < 2) return { n: scores.length, days: days.size, te: null, sdc95: null };
+  const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+  const te = Math.sqrt(scores.reduce((a, b) => a + (b - mean) ** 2, 0) / (scores.length - 1));
+  return { n: scores.length, days: days.size, te, sdc95: 1.96 * Math.SQRT2 * te };
+}
+
+/* The exportable result record. A report is a picture of one attempt; this is the
+   machine-readable ledger of all of them, with every column the verification plan
+   needs to tell a real change from a different rule set, a different calibration or a
+   different phone — including the attempts that earned no grade. */
+function sessionsCsv(sessions) {
+  const cell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const subKeys = [...new Set((sessions || []).flatMap(x => Object.keys(x.subs || {})))];
+  const head = ["date", "mode", "score", "reason (blank score = analyzed, not graded)", "video", "reps counted"]
+    .concat(Object.values(PROV_LABEL)).concat(subKeys.map(k => "sub-score: " + k)).concat(["key metrics"]);
+  const rows = (sessions || []).map(x => [x.date ?? "", x.mode ?? "", x.score ?? "", x.why ?? "", x.file ?? "", x.reps ?? ""]
+    .concat(Object.keys(PROV_LABEL).map(k => x.prov?.[k] ?? ""))
+    .concat(subKeys.map(k => x.subs?.[k] ?? ""))
+    .concat([(x.key || []).join(" | ")]));
+  const meta = [
+    `JumpLab session record - ${(sessions || []).length} sessions, exported ${new Date().toLocaleString()}`,
+    `app ${APP_VERSION} · scoring rules ${RULES_VERSION} · this file came off this device only (localStorage "${SESSIONS_KEY}") and nothing was uploaded`,
+    `a blank score means the attempt was analyzed and NOT graded; the reason column says why. A blank score is not a zero.`,
+    `compare rows only where the setup columns match; a row whose "scoring rules" or "app version" differs was measured by a different ruler.`
+  ];
+  return "\ufeff" + meta.map(m => cell(m)).join("\r\n") + "\r\n" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");
+}
+
 const SESSIONS_KEY = "jumplab.sessions.v1";
 let videoName = null;   // file name of the loaded clip — identifies repeat runs of the same video
 /* Pose-data cache: the expensive pass is landmarking, not arithmetic. Re-analyzing
@@ -2698,7 +2791,7 @@ let videoName = null;   // file name of the loaded clip — identifies repeat ru
    tick "Re-track pose". */
 let poseCache = null;   // { key, samples, info }
 const loadSessions = () => { try { return JSON.parse(localStorage.getItem(SESSIONS_KEY)) || []; } catch { return []; } };
-const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", app: "app version" };
+const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", rules: "scoring rules", device: "device & browser", app: "app version" };
 function provDiffs(a, b) {
   return Object.keys(PROV_LABEL)
     .filter(k => (a?.[k] ?? null) !== (b?.[k] ?? null))
@@ -2706,7 +2799,10 @@ function provDiffs(a, b) {
 }
 function currentProv() {
   return {
-    app: APP_VERSION, model: MODEL_NAME,
+    /* Everything that could have changed the ruler, per workbook Task 6: the model, the
+       rule set, the device, the view the athlete chose AND the view the clip turned out
+       to be, the calibration height, and both frame rates. */
+    app: APP_VERSION, model: MODEL_NAME, rules: RULES_VERSION, device: deviceTag(),
     view: lastCfg?.view ?? null, variant: lastCfg?.variant ?? null, level: lastCfg?.level ?? null,
     viewDet: lastCfg?.viewDetected ?? null,
     sport: lastCfg?.sport ?? null, heightCm: lastCfg ? Math.round(lastCfg.heightCm) : null,
@@ -2716,7 +2812,11 @@ function currentProv() {
 }
 function saveSession(rep) {
   const rec = {
-    id: Date.now(), date: new Date().toLocaleString(), mode: rep.mode, score: rep.score,
+    /* An attempt that earned no grade is still an attempt: the verification plan asks
+       for EVERY trial to be included, so it is stored — as a blank score plus the
+       reason, never as a 0, which would read as the worst jump ever thrown. */
+    id: Date.now(), date: new Date().toLocaleString(), mode: rep.mode,
+    score: rep.score ?? null, why: rep.score == null ? (rep.noGrade || "no grade — measurement unavailable") : null,
     file: videoName,   // repeat-run matching for the Run stability readout
     /* Sub-scores are stored, not just the composite: when two runs of (what the
        user believes is) the same set disagree, the composite delta is useless —
@@ -2741,11 +2841,12 @@ function renderHistory(rep) {
     return;
   }
   box.innerHTML = s.map((x, i) => {
-    if (i === 0) return `<div class="histrow"><span class="hdate">${x.date}</span><span class="hscore">${x.score}</span><b>this session</b><span class="hkey">${(x.key || []).join(" · ")}</span></div>`;
-    const d = s[0].score - x.score;                       // today minus that older session
+    if (i === 0) return `<div class="histrow"><span class="hdate">${x.date}</span><span class="hscore">${x.score ?? "no grade"}</span><b>this session</b>${x.why ? `<span class="hsetup">${x.why}</span>` : ""}<span class="hkey">${(x.key || []).join(" · ")}</span></div>`;
+    const d = Number.isFinite(s[0].score) && Number.isFinite(x.score) ? s[0].score - x.score : null;                       // today minus that older session
     const diffs = provDiffs(s[0].prov, x.prov);
-    return `<div class="histrow"><span class="hdate">${x.date}</span><span class="hscore">${x.score}</span>` +
-      `<span class="${d >= 0 ? "hdelta-up" : "hdelta-down"}">${d >= 0 ? "+" : ""}${d} since then</span>` +
+    return `<div class="histrow"><span class="hdate">${x.date}</span><span class="hscore">${x.score ?? "no grade"}</span>${x.why ? `<span class="hsetup">${x.why}</span>` : ""}` +
+      (d === null ? `<span class="hsetup">nothing to subtract — one side of this pair never got a grade</span>`
+        : `<span class="${d >= 0 ? "hdelta-up" : "hdelta-down"}">${d >= 0 ? "+" : ""}${d} since then</span>`) +
       `<span class="hkey">${(x.key || []).join(" · ")}</span>` +
       (diffs.length ? `<span class="hsetup">⚠ setup differs — ${diffs.join(" · ")} — score change is indicative only</span>` : "") +
       /* The composite delta is a headline, not a diagnosis. When two runs disagree,
@@ -2772,6 +2873,20 @@ function subDiff(a, b) {
   if (!rows.length) return `<span class="subd">components identical — a composite move this size did NOT come from the sub-scores (check rep count and provenance)</span>`;
   return `<div class="subdiff">vs then: ${rows.join("  ")}</div>`;
 }
+/* The exportable result record. The workbook's build order asks for Tasks 1-2 plus an
+   exportable record before anything else, and the verification plan asks for every
+   attempted trial to appear in the results — so this is the whole ledger, no-grade
+   attempts included, with the setup columns beside the score so a change can be traced
+   to the rule set, the calibration, the frame rate or the phone that produced it. */
+$("csvHistBtn").onclick = () => {
+  const s = loadSessions();
+  if (!s.length) { status("Nothing to export yet — analyze a clip first, and sessions start saving here."); return; }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([sessionsCsv(s)], { type: "text/csv" }));
+  a.download = "jumplab-sessions.csv"; a.click();
+  const blank = s.filter(x => x.score == null).length;
+  status(`Exported ${s.length} session${s.length > 1 ? "s" : ""} as CSV${blank ? `, ${blank} of them graded no-result (a blank score is not a zero)` : ""} — this file leaves your device only because you pressed the button.`);
+};
 $("clearHistBtn").onclick = () => {
   localStorage.removeItem(SESSIONS_KEY);
   if (lastReport) renderHistory(lastReport);
@@ -3653,6 +3768,14 @@ function renderReport(rep) {
   $("perspective").innerHTML = rep.perspective.map(r =>
     `<p class="persp ${r.tier}">${r.txt}</p>`).join("");
 
+  /* Every number on this page came out of a rule set, and a rule set has a version.
+     Printed as a metric, so it reaches the report, the .txt export and the PDF without
+     being typed into any of them by hand, and stored with the session so a score can
+     always be traced back to the rules that produced it. */
+  if (Array.isArray(rep.metrics) && !rep.metrics.some(([k]) => k === "Scoring rules"))
+    rep.metrics.push(["Scoring rules", RULES_VERSION,
+      "the threshold and weight set that produced this score — two sessions must share it before the app compares their scores, and it travels into the session history and the CSV record"]);
+
   $("metrics").innerHTML = rep.metrics.map(([k, v, note]) =>
     `<div class="metric"><div class="mk">${k}</div><div class="mv">${v}</div><div class="mn">${note || "&nbsp;"}</div></div>`).join("");
 
@@ -3664,7 +3787,7 @@ function renderReport(rep) {
   if (videoName) {
     const prov0 = currentProv();
     const prior = loadSessions()
-      .filter(x => x.mode === rep.mode && x.file === videoName &&
+      .filter(x => x.mode === rep.mode && x.file === videoName && Number.isFinite(x.score) &&
         provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0)
       .slice(-4);
     if (prior.length && Number.isFinite(rep.score)) {
@@ -3738,27 +3861,50 @@ function renderReport(rep) {
       const prov0 = currentProv();
       const prior = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) &&
         provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0).slice(-5);
+      if (!prior.length) {
+        /* No comparable session is a result too, and it needs a reason: sessions saved
+           before the rule set carried a version stamp count as UNKNOWN rules, not as
+           today's, and pretending otherwise is how a rule change gets read as fatigue. */
+        const dropped = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) && provDiffs(x.prov, prov0).length);
+        if (dropped.length) {
+          /* provDiffs prints `second argument → first`, so pass the OLD session last to
+             read it as then → now — the same order the history rows use. */
+          const why = provDiffs(prov0, dropped[0].prov);
+          rep.feedback.unshift({ level: "info", area: "Baseline paused", t: null,
+            tip: `${dropped.length} earlier session${dropped.length > 1 ? "s of" : " of"} this test are stored, but not under this exact setup (${why.slice(0, 3).join(" · ")}). Sessions saved before the scoring rule set carried a version stamp count as unknown rules rather than today's, so the app will not subtract them as if the ruler had never changed — no baseline is quoted this time. From this session on, the stamp is stored and comparisons resume; the older rows stay in the history, labeled.` });
+        }
+      }
       if (prior.length) {
         const base = prior.reduce((a, x) => a + x.score, 0) / prior.length;
         const d = rep.score - base;
+        /* What counts as a change? The workbook's acceptance check is that change labels
+           reflect MEASURED repeatability, so the athlete's own repeat-day spread of this
+           same test in this same setup sets the threshold: typical error is the SD of
+           those scores and a change must clear 1.96·√2·TE to be 95% likely real. Until
+           three separate days are stored, the 4-point default stays in force — and the
+           card says out loud that the number is the app's assumption, not a measurement. */
+        const rb = repeatability(loadSessions(), rep.mode, prov0, rep.score);
+        const noise = rb?.sdc95 ? Math.max(2, Math.round(rb.sdc95)) : 4;
         const movers = [];
         for (const k of Object.keys(rep.subs)) {
           const vals = prior.map(x => x.subs ? x.subs[k] : null).filter(Number.isFinite);
           if (!vals.length || rep.subs[k] == null) continue;
           const diff = rep.subs[k] - vals.reduce((a, v) => a + v, 0) / vals.length;
-          if (Math.abs(diff) >= 4) movers.push([k, diff]);
+          if (Math.abs(diff) >= noise) movers.push([k, diff]);
         }
         movers.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
         const mv = movers.slice(0, 3).map(([k, v]) => `${k} ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(0)}`).join(" · ");
         rep.baseline = { n: prior.length, score: base, delta: d };
-        rep.feedback.unshift({ level: Math.abs(d) < 5 ? "info" : d > 0 ? "good" : "warn", area: "Your baseline", t: null,
-          tip: `Your own baseline on this test (${prior.length} prior session${prior.length > 1 ? "s" : ""} stored on this device, same setup): composite ${base.toFixed(0)}; this attempt ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). ${mv ? "Biggest measured changes: " + mv + "." : "No sub-score moved by 4+ points — this attempt matches your baseline within measurement noise."} Only sub-scores BOTH the baseline clips and this clip measured are compared; anything the older clips could not measure is left out instead of guessed.` });
+        rep.feedback.unshift({ level: Math.abs(d) < noise ? "info" : d > 0 ? "good" : "warn", area: "Your baseline", t: null,
+          tip: `Your own baseline on this test (${prior.length} prior session${prior.length > 1 ? "s" : ""} stored on this device, same setup): composite ${base.toFixed(0)}; this attempt ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). ${mv ? "Biggest measured changes: " + mv + "." : "No sub-score moved by " + noise + "+ points — this attempt matches your baseline within the noise measured from your own repeats."} Only sub-scores BOTH the baseline clips and this clip measured are compared; anything the older clips could not measure is left out instead of guessed. ${rb?.te
+            ? `Repeatability measured from you: ${rb.n} graded attempts on ${rb.days} different days, typical error ${rb.te.toFixed(1)} points, so a change has to clear about ${noise} to be worth believing.`
+            : `Only ${rb?.days ?? 1} day of repeats is stored, so the ±${noise} noise floor applied here is the app's default assumption rather than your measurement — two more sessions on different days and this card sizes the noise from your own data.`}` });
         if (Array.isArray(rep.perspective)) rep.perspective.unshift({ tier: "level",
           txt: `Against YOUR OWN previous attempts of this test (baseline ${base.toFixed(0)} from ${prior.length} stored session${prior.length > 1 ? "s" : ""} in the same setup): this attempt scores ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). That self-comparison is the default yardstick; the population figures below are context only.` });
       }
     }
   } catch { /* history is optional, the analysis is not */ }
-  if (rep.score != null) saveSession(rep);   // a withheld grade is a NO RESULT — not a 0 dropped into the history
+  saveSession(rep);   // EVERY attempt is stored, graded or not: an ungraded one carries a blank score plus its reason, never a 0
   renderHistory(rep);
 
   $("results").scrollIntoView({ behavior: "smooth" });
@@ -4305,7 +4451,7 @@ $("pdfBtn").onclick = async () => {
     doc.setFontSize(8.5); setText(sub);
     for (const m of [
       lastCfg ? `Athlete: ${showLb(lastCfg.bodyweightKg)} bodyweight + ${showLb(lastCfg.loadKg)} load  |  ${showFtIn(lastCfg.heightCm)} tall  |  ${lastCfg.level}  |  ${lastCfg.sport}` : "",
-      `Method: ${MODEL_NAME} pose landmarks + rule-based scoring (nothing learns from your videos)  |  app ${APP_VERSION}  |  ${lastCfg?.view ?? "?"} view${lastCfg?.variant && lastCfg.variant !== "auto" ? "  |  position filter: " + lastCfg.variant : ""}`,
+      `Method: ${MODEL_NAME} pose landmarks + rule-based scoring (nothing learns from your videos)  |  app ${APP_VERSION}  |  scoring rules ${RULES_VERSION}  |  ${lastCfg?.view ?? "?"} view${lastCfg?.variant && lastCfg.variant !== "auto" ? "  |  position filter: " + lastCfg.variant : ""}`,
       samplesInfo ? `Sampling: ${samplesInfo.frames} poses at ~${samplesInfo.effective} fps (source ${samplesInfo.source || "unknown"} fps)` +
         (samplesInfo.trim ? `  |  analyzed window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s of dead time cut: ${samplesInfo.trim.how})` : "") : "",
       r.manualUsed ? `Jump events: athlete-confirmed${r.manualUsed.plantT != null ? `  |  plant ${(+r.manualUsed.plantT).toFixed(3)} s` : ""}  |  takeoff ${(+r.manualUsed.takeoffT).toFixed(3)} s  |  landing ${(+r.manualUsed.landT).toFixed(3)} s (file time — the flight was timed between these frames)` : ""

@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.0" />
+<link rel="stylesheet" href="style.css?v=0.9.1" />
 </head>
 <body>
 <header>
@@ -181,7 +181,7 @@
 
     <div class="panel">
       <h3>Sub-scores</h3>
-      <p class="subnote">Anchors are hand-set thresholds from standard coaching practice (90–110° countermovement bottom, rigid plank line, ~2 s transition, etc.), weighted into the composite — not a validated normative database. The Technique Guide has the full scoring basis.</p>
+      <p class="subnote">Anchors are hand-set thresholds from standard coaching practice (90–110° countermovement bottom, rigid plank line, ~2 s transition, etc.), weighted into the composite — not a validated normative database. The Technique Guide has the full scoring basis. Every score also stamps which version of these rules produced it (now <b>rules-0.9</b>): two sessions must share that stamp before their scores are compared, and it travels into the report, the PDF and the CSV record.</p>
       <div id="subscores"></div>
     </div>
 
@@ -215,8 +215,10 @@
     <div class="panel">
       <h3>📁 Session history <small style="color:var(--dim);font-weight:400">— saved on this device only; nothing is uploaded</small></h3>
       <div id="historyList"></div>
-      <p class="note" style="margin-top:10px">Scores compare honestly only between <b>equivalent</b> sessions. Any row listing setup changes (camera view, position filter, calibration height, frame rate, app/model version…) had a different setup — treat its delta as indicative, not a measured change. Expect repeat-day noise before labeling a trend real.</p>
+      <p class="note" style="margin-top:10px">Scores compare honestly only between <b>equivalent</b> sessions. Any row listing setup changes (camera view, position filter, calibration height, frame rate, scoring rule set, app build, device…) had a different setup — treat its delta as indicative, not a measured change. Until the app has two or more of your sessions on <b>different days</b>, the change threshold it quotes is its own default assumption; after that it is measured from your own repeats. Attempts that earned no grade are kept in the record as blank scores with their reason — an unfinished trial is data, not a zero.</p>
+      <button id="csvHistBtn" class="btn ghost">⬇ Export sessions (.csv)</button>
       <button id="clearHistBtn" class="btn ghost">🗑 Clear history</button>
+      <p class="note">The CSV is the exportable result record: every session with its score — or the reason it had none — plus sub-scores, the video name, and every setup column (scoring rule set, app build, pose model, camera view, calibration height, frame rates, device). Open it in a spreadsheet to check the app's counts and scores against what you recorded by hand.</p>
     </div>
 
     <div class="panel">
@@ -324,9 +326,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.7 · named height methods A/B + agreement check · cue→frame evidence seeking · local session history · inputs lb &amp; ft/in · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.1 · scoring rules rules-0.9 · height methods A/B + agreement check · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.0"></script>
+<script type="module" src="app.js?v=0.9.1"></script>
 </body>
 </html>
