@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.9 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.10 · 2026-12-04";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -476,6 +476,7 @@ async function collectSamples({ stride = 1, from = 0, to, label = "Tracking pose
   const wallStart = performance.now();
   budgetHit = false;
   let n = 0, stalls = 0, tsBase = null, lastT = -1;
+  let pxW = null, pxH = null;   // video size the already-tracked pts are expressed in
   /* Per-frame paces, so the budget projection uses the machine's CURRENT speed
      (median of the recent frames), not an average contaminated by model
      warm-up, the opening seek, or a mid-pass stall. */
@@ -550,6 +551,21 @@ async function collectSamples({ stride = 1, from = 0, to, label = "Tracking pose
     const tMs = Math.round(t * 1000);
     if (tsBase === null) tsBase = mpTs + 1 - tMs;
     mpTs = Math.max(tsBase + tMs, mpTs + 1);
+
+    /* The video's reported size can CHANGE mid-file: phone clips carry rotation
+       metadata the browser applies only when the first real frame decodes (the
+       coded 1920×1080 becomes the displayed 1080×1920). Landmarks are stored in
+       pixel space, so a mid-pass flip bakes two different coordinate systems into
+       one pass — the overlay then paints the skeleton off the athlete until the
+       whole clip is re-run. Detect the flip and rescale everything tracked under
+       the old size, so one pass is always internally consistent. */
+    const vw = v.videoWidth, vh = v.videoHeight;
+    if (pxW && vw && (vw !== pxW || vh !== pxH)) {
+      const kx = vw / pxW, ky = vh / pxH;
+      for (const s of out) for (const p of s.pts) { p.x *= kx; p.y *= ky; }
+      fitPlayer();   // the wrapper's aspect was set from the pre-rotation size
+    }
+    if (vw && vh) { pxW = vw; pxH = vh; }
 
     const res = landmarker.detectForVideo(v, mpTs);
     if (res.landmarks?.length) {
@@ -4082,11 +4098,24 @@ function fitPlayer() {
   wrap.style.aspectRatio = v.videoWidth + " / " + v.videoHeight;
 }
 srcVideo.addEventListener("loadedmetadata", fitPlayer);
+/* The video element fires its own "resize" whenever its presented size changes
+   (rotation metadata applying late, codec switching tracks) — that is exactly the
+   moment the wrapper aspect and any painted skeleton go stale. Re-fit and repaint. */
+srcVideo.addEventListener("resize", () => {
+  fitPlayer();
+  if (samples.length) drawOverlayAt(srcVideo.currentTime);
+});
 window.addEventListener("resize", () => {
   fitPlayer();
   if (samples.length) drawOverlayAt(srcVideo.currentTime);
 });
-new ResizeObserver(() => fitPlayer()).observe(srcVideo);
+new ResizeObserver(() => {
+  fitPlayer();
+  /* The wrapper resized → the video-pixel→screen mapping changed. Repaint even
+     while paused, or the cached last paint sits visibly off the athlete until
+     something else happens to trigger a redraw. */
+  if (samples.length) drawOverlayAt(srcVideo.currentTime);
+}).observe(srcVideo);
 
 /* skeleton overlay synced to playback */
 function paintSkeleton(ctx, p, unit = 1) {
