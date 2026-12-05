@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.6 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.7 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -3857,7 +3857,16 @@ function movementCurve(rep) {
 
 function renderReport(rep) {
   $("results").classList.remove("hidden");
-  if (/Jump/.test(rep.mode || "")) { $("reviewPanel").classList.remove("hidden"); paintMarks(); }
+  /* The frame-review panel is shown where it is actually needed, not everywhere:
+     game/broadcast footage (camera moves make the auto-detection untrustworthy),
+     any jump whose grade had to be WITHHELD (confirming two frames is the way
+     back to a grade), or when the athlete's own marks are already in play. A clean
+     tripod jump squat that validated on its own does not get shown manual marks. */
+  const jumpMode = /Jump/.test(rep.mode || "");
+  const gameClip = /Jump analysis/i.test(rep.mode || "");
+  const reviewNeeded = gameClip || rep.score == null || reviewMarks.takeoffT != null;
+  $("reviewPanel").classList.toggle("hidden", !(jumpMode && reviewNeeded));
+  if (jumpMode && reviewNeeded) paintMarks();
   if (rep.score == null) {
     /* Lead with what could NOT be measured, and say what happens next — a
        number on an unverified jump is worse than no number. */
