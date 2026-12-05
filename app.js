@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.4 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.5 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -4788,14 +4788,35 @@ const reviewMarks = { plantT: null, takeoffT: null, landT: null };
 function clearReviewMarks() { reviewMarks.plantT = reviewMarks.takeoffT = reviewMarks.landT = null; paintMarks(); }
 function paintMarks() {
   const fmt = v => v == null ? "—" : v.toFixed(3) + " s";
-  $("markPlantBtn").textContent = `👣 plant: ${fmt(reviewMarks.plantT)}`;
-  $("markTakeBtn").textContent = `▲ takeoff: ${fmt(reviewMarks.takeoffT)}`;
-  $("markLandBtn").textContent = `▼ landing: ${fmt(reviewMarks.landT)}`;
+  $("markTakeBtn").textContent = `① ▲ takeoff: ${fmt(reviewMarks.takeoffT)}`;
+  $("markLandBtn").textContent = `② ▼ landing: ${fmt(reviewMarks.landT)}`;
+  $("markPlantBtn").textContent = `👣 plant (optional): ${fmt(reviewMarks.plantT)}`;
+  /* One step at a time: landing is meaningless before a takeoff exists to time from,
+     and marking both on the same frame (the old 0-ms trap) should be impossible. */
+  const landBtn = $("markLandBtn");
+  landBtn.disabled = reviewMarks.takeoffT == null;
+  landBtn.title = reviewMarks.takeoffT == null ? "Set the takeoff first" : "The first frame the foot is back on the floor";
   const e = $("reviewEcho");
   if (!e) return;
-  e.textContent = reviewMarks.takeoffT != null && reviewMarks.landT != null
-    ? `Takeoff ${reviewMarks.takeoffT.toFixed(3)} s → landing ${reviewMarks.landT.toFixed(3)} s = ${((reviewMarks.landT - reviewMarks.takeoffT) * 1000).toFixed(0)} ms of flight in file time. Press ▶ Analyze again to re-score with these marks — the run reuses the pose data already tracked, so it takes a second.`
-    : "Scrub or step the player above to a frame, then press a mark button. Once takeoff AND landing are marked, press ▶ Analyze again — it reuses the pose data already tracked and re-scores on your frames.";
+  e.classList.remove("warnrow");
+  if (reviewMarks.takeoffT == null) {
+    e.textContent = "Step ⏴/⏵ to the FIRST frame where the feet are visibly off the floor → press ① ▲ takeoff. Then step forward to the first frame the foot is back down → press ② ▼ landing. Then press ▶ Analyze again — it reuses the pose data and re-scores in seconds.";
+  } else if (reviewMarks.landT == null) {
+    e.textContent = `Takeoff set at ${reviewMarks.takeoffT.toFixed(3)} s. Now step ⏵ forward to the FIRST frame the foot is back on the floor, then press ② ▼ landing. (If you picked the wrong takeoff frame, press it again at the right spot, or Clear marks to start over.)`;
+  } else {
+    const ms = (reviewMarks.landT - reviewMarks.takeoffT) * 1000;
+    if (ms <= 0) {
+      e.classList.add("warnrow");
+      e.textContent = `⚠ Your two marks are at the same spot — ${ms.toFixed(0)} ms of flight is not a jump, and the app will not score it as one. The usual cause: landing pressed before stepping forward. Step ⏵ to the first frame the foot is back down and press ② ▼ landing again — the takeoff mark stays where it is.`;
+    } else if (ms > 1200) {
+      e.classList.add("warnrow");
+      e.textContent = `⚠ ${ms.toFixed(0)} ms of flight implies a ~1 m jump — not human. Either one mark is on the wrong frame, or this is slow-motion footage: set the Clip speed selector to ½ or ¼ first, then re-mark both frames.`;
+    } else if (ms < 100) {
+      e.textContent = `Flight ${ms.toFixed(0)} ms — that is a small hop, near the limit of what the frame rate can time (each frame is ~33 ms at 30 fps). If the feet clearly left the floor higher than that, re-check both marks.`;
+    } else {
+      e.textContent = `Flight ${ms.toFixed(0)} ms ✓ — takeoff ${reviewMarks.takeoffT.toFixed(3)} s → landing ${reviewMarks.landT.toFixed(3)} s. Press ▶ Analyze again to re-score with these marks — the run reuses the pose data already tracked, so it takes a second.`;
+    }
+  }
 }
 function frameStep(dt) {
   const fps = (samplesInfo && samplesInfo.effective) || Math.min(60, +($("fpsSel").value) || 30);

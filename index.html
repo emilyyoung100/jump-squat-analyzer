@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.4" />
+<link rel="stylesheet" href="style.css?v=0.9.5" />
 </head>
 <body>
 <header>
@@ -80,17 +80,17 @@
       <canvas id="overlay" class="hidden"></canvas>
     </div>
     <div id="reviewPanel" class="hidden">
-      <h3>Review the frames — confirm the jump (game &amp; broadcast footage)</h3>
-      <p class="note">Zooming, panning or shaky cameras can fool the automatic takeoff/landing detection. Scrub (or step frame by frame) to the exact frames and confirm them yourself — a human-confirmed takeoff and first landing contact outrank the detected ones, and the jump height is then timed from the flight alone, which no pixel scale can inflate.</p>
+      <h3>Review the frames — confirm the takeoff &amp; landing</h3>
+      <p class="note">Automatic takeoff/landing detection can be fooled by zooming, panning or shaky cameras — and on a 30&nbsp;fps clip the whole flight is only ~10 frames, so one frame changes the height a lot. Confirm the two moments yourself: step frame by frame and mark them in order below. Your marks outrank the detected ones, and the height is then timed from the flight alone, which no pixel scale can inflate.</p>
       <div class="run-row">
         <button id="stepBackBtn" class="btn ghost" title="Step back one analyzed frame">⏴ frame</button>
         <span id="frameEcho" class="echo">0.000 s</span>
         <button id="stepFwdBtn" class="btn ghost" title="Step forward one analyzed frame">frame ⏵</button>
       </div>
       <div class="run-row">
-        <button id="markPlantBtn" class="btn ghost">👣 plant: —</button>
-        <button id="markTakeBtn" class="btn ghost">▲ takeoff: —</button>
-        <button id="markLandBtn" class="btn ghost">▼ landing: —</button>
+        <button id="markTakeBtn" class="btn ghost">① ▲ takeoff: —</button>
+        <button id="markLandBtn" class="btn ghost" disabled>② ▼ landing: —</button>
+        <button id="markPlantBtn" class="btn ghost" title="Optional: for run-up jumps, mark the final foot contact before takeoff to unlock the approach-rhythm cue">👣 plant (optional): —</button>
         <button id="clearMarksBtn" class="btn ghost">Clear marks</button>
       </div>
       <p id="reviewEcho" class="note">Marks use the player's current position. Once takeoff AND landing are marked, press ▶ Analyze again — it reuses the pose data already tracked and re-scores on your frames.</p>
@@ -335,9 +335,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.2 · scoring rules rules-0.9 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.5 · scoring rules rules-0.9.1 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.4"></script>
+<script type="module" src="app.js?v=0.9.5"></script>
 </body>
 </html>
