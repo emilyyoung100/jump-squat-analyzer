@@ -87,6 +87,15 @@ time-stretched slow-motion file), stops quoting benchmark comparisons built on i
 the composite score at 62 and Explosiveness at 40, and leaves the angle and symmetry
 scores alone, because those still measure fine.
 
+**No grade for a chain that never happened:** the same no-misleading-number rule governs
+the Burpee tab. If a clip contains **zero complete chains** (every attempt skipped or
+broke a link of floor → push-up → feet recovered → jump), the composite grade is
+withheld entirely — the push-up and jump halves stay on screen as sub-scores, labeled as
+partials. Before v0.9.3 a good push-up half could carry an unfinished chain to a B; the
+chain-completion component alone was too light a tax. A blank grade is stored as blank
+plus the reason, never as a zero, and the CSV record names the event frames and
+thresholds each number was measured against.
+
 **Clip speed selector:** a slow-motion file is already time-stretched (e.g. 240 fps footage
 saved as a 120 fps file plays at ½ speed, so its timestamps run half as fast as real time).
 Pick ½ or ¼ speed in the UI and flight time / tempo are converted back to real seconds —

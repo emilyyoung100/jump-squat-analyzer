@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.2 · 2026-12-03";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.3 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1416,7 +1416,7 @@ function analyzeJump(samples, cfg) {
           : `flight read ${(tFlight * 1000).toFixed(0)} ms but was rejected — ${whyNoFlight}`],
       ["Height B — hip rise (standing→apex)", showIn(hipRise * 100), "context only — pixel-calibrated approximation, NOT the graded jump height; camera zoom/pan inflates it"],
       ["Height A/B agreement check", (hipRise > 0.02 && hFromFlight > 0.01) ? `${(Math.min(hFromFlight, hipRise) / Math.max(hFromFlight, hipRise) * 100).toFixed(0)}%` : "n/a",
-        (hipRise > 0.02 && hFromFlight > 0.01) ? (agrees ? "methods agree — height is consistent" : "DISAGREE — timing or scale is wrong; scrub takeoff & landing to inspect") : "only one method had usable data"],
+        (hipRise > 0.02 && hFromFlight > 0.01) ? (agrees ? "methods agree — height is consistent" : "DISAGREE — the two estimates differ; scrub takeoff & landing to inspect") : "only one method had usable data"],
       /* Task 1's other half, answered where the height is shown rather than buried in
          the code. The flight clock starts when the feet CLEAR a line above the floor and
          stops when they fall back through it, not at floor contact, so the true flight is
@@ -1468,6 +1468,7 @@ function analyzeJump(samples, cfg) {
     flightValid, agrees, hipRise, hFromFlight };
   /* Task 5 — event times so each cue can link to the frame it is about. */
   const ev = rep.ev = { crouchT: samples[crouch].t, takeoffT: tTakeoff, landT: tLand, apexT: samples[apex].t };
+  rep.thrCm = thr * 100;   // the clearance line this height was timed against — stamped into the session record
   if (plantT !== null) ev.plantT = plantT;   // confirmed final plant — HUD/clip/PDF marker
   rep.manualUsed = manualConfirm ? { plantT, takeoffT: tTakeoff, landT: tLand } : null;
   if (!heightTrusted) {
@@ -2030,6 +2031,12 @@ function analyzeBurpee(samples, cfg) {
   for (const [k, v] of parts) subs[k] = v === null ? 0 : v;
   const wSum = parts.reduce((t, [, v, w]) => t + (v === null ? 0 : w), 0) || 1;
   const score = Math.round(parts.reduce((t, [, v, w]) => t + (v === null ? 0 : v * w), 0) / wSum);
+  /* Checklist §2: an incomplete chain cannot earn a misleading overall grade. Chain
+     completion was only a 10% tax — good halves still carried zero complete chains to
+     a ~85 composite, a B for a burpee that was never completed. When nothing completed,
+     the composite is withheld outright (same contract as jump mode's null score): the
+     halves below stay visible, labeled as halves. */
+  const noChain = done === 0;
 
   /* Each cue is pinned to the frame it is actually ABOUT, not to one shared
      instant: five cards all pointing at the same second would put one screenshot in
@@ -2056,7 +2063,7 @@ function analyzeBurpee(samples, cfg) {
   };
   const rep = {
     mode: variant === "knee" ? "Burpee — knee variation (push-up + jump chain)" : "Burpee — push-up + jump chain",
-    score, subs,
+    score: noChain ? null : score, subs,
     metrics: [
       ...trimMetrics(),
       ["Chains attempted", String(rows.length), `${done} complete (${compliant.length ? `${compliant.filter(r => r.fl).length} with both halves clean` : "none fully clean"}) — see breakdown`],
@@ -2090,6 +2097,10 @@ function analyzeBurpee(samples, cfg) {
     flightValid: !!feat?.valid, agrees: feat ? !!feat.agrees : false,
     hipRise: feat ? feat.hipRise : null, hFromFlight: feat ? feat.hFromFlight : null };
   rep.ev = feat ? { takeoffT: feat.t0, landT: feat.landT, apexT: feat.apexT } : {};
+  rep.thrCm = thrA * 100;   // the clearance line this mode timed flights against — stamped into the session record
+  rep.noGrade = noChain
+    ? `${rows.length} chain${rows.length === 1 ? "" : "s"} attempted, none completed all five rules — an incomplete chain earns no overall grade`
+    : null;
   rep.perspective = [
     { tier: "info", txt: `Burpee chain: floor phase → push-up → feet recovered → jump. ${rows.length} chain${rows.length === 1 ? "" : "s"} found, ${done} met all five rules (push-up to ~90°, transition under ~2 s, real flight, ${variant === "knee" ? "knee→hip→shoulder line" : "plank line"}, no missing link). This is the one mode that REQUIRES a mixed clip — it grades the transitions, so do not cut between exercises here.` },
     { tier: "info", txt: "Flight time is timed with the SAME sub-frame interpolated events as the Jump tab (one shared timer across modes) — the same jump run through either tab yields the same flight time. Transitions are measured floor-phase-end to takeoff — the clock that burpee scoring actually rewards." },
@@ -2768,7 +2779,7 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.9";
+const RULES_VERSION = "rules-0.9.1";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,
@@ -2836,15 +2847,16 @@ function sessionsCsv(sessions) {
   const cell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const subKeys = [...new Set((sessions || []).flatMap(x => Object.keys(x.subs || {})))];
   const head = ["date", "mode", "score", "reason (blank score = analyzed, not graded)", "video", "reps counted"]
-    .concat(Object.values(PROV_LABEL)).concat(subKeys.map(k => "sub-score: " + k)).concat(["key metrics"]);
+    .concat(Object.values(PROV_LABEL)).concat(subKeys.map(k => "sub-score: " + k))
+    .concat(["key metrics", "event frames (clip s)", "timestamp (UTC, sortable)"]);
   const rows = (sessions || []).map(x => [x.date ?? "", x.mode ?? "", x.score ?? "", x.why ?? "", x.file ?? "", x.reps ?? ""]
     .concat(Object.keys(PROV_LABEL).map(k => x.prov?.[k] ?? ""))
     .concat(subKeys.map(k => x.subs?.[k] ?? ""))
-    .concat([(x.key || []).join(" | ")]));
+    .concat([(x.key || []).join(" | "), x.ev ?? "", x.iso ?? ""]));
   const meta = [
     `JumpLab session record - ${(sessions || []).length} sessions, exported ${new Date().toLocaleString()}`,
     `app ${APP_VERSION} · scoring rules ${RULES_VERSION} · this file came off this device only (localStorage "${SESSIONS_KEY}") and nothing was uploaded`,
-    `a blank score means the attempt was analyzed and NOT graded; the reason column says why. A blank score is not a zero.`,
+    `a blank score means the attempt was analyzed and NOT graded; the reason column says why. A blank score is not a zero. "event frames" are the clip-seconds the height was timed between; "measurement thresholds" names the clearance line and agreement bands that produced the number.`,
     `compare rows only where the setup columns match; a row whose "scoring rules" or "app version" differs was measured by a different ruler.`
   ];
   return "\ufeff" + meta.map(m => cell(m)).join("\r\n") + "\r\n" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");
@@ -2860,23 +2872,27 @@ let videoName = null;   // file name of the loaded clip — identifies repeat ru
    tick "Re-track pose". */
 let poseCache = null;   // { key, samples, info }
 const loadSessions = () => { try { return JSON.parse(localStorage.getItem(SESSIONS_KEY)) || []; } catch { return []; } };
-const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", rules: "scoring rules", device: "device & browser", app: "app version" };
+const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", rules: "scoring rules", device: "device & browser", app: "app version", thr: "measurement thresholds" };
 function provDiffs(a, b) {
   return Object.keys(PROV_LABEL)
     .filter(k => (a?.[k] ?? null) !== (b?.[k] ?? null))
     .map(k => `${PROV_LABEL[k]}: ${b?.[k] ?? "?"} → ${a?.[k] ?? "?"}`);
 }
-function currentProv() {
+function currentProv(rep = lastReport) {
   return {
     /* Everything that could have changed the ruler, per workbook Task 6: the model, the
        rule set, the device, the view the athlete chose AND the view the clip turned out
-       to be, the calibration height, and both frame rates. */
+       to be, the calibration height, and both frame rates. The numeric thresholds the
+       height was timed against ride along as text, so a row's ruler is readable without
+       the source — the clearance line is per-athlete (scales with entered height), the
+       A/B agreement band and flight window are rule-set constants. */
     app: APP_VERSION, model: MODEL_NAME, rules: RULES_VERSION, device: deviceTag(),
     view: lastCfg?.view ?? null, variant: lastCfg?.variant ?? null, level: lastCfg?.level ?? null,
     viewDet: lastCfg?.viewDetected ?? null,
     sport: lastCfg?.sport ?? null, heightCm: lastCfg ? Math.round(lastCfg.heightCm) : null,
     bwLb: lastCfg ? Math.round(kgToLb(lastCfg.bodyweightKg)) : null,
-    fpsSrc: samplesInfo?.source ?? null, fpsEff: samplesInfo?.effective ?? null
+    fpsSrc: samplesInfo?.source ?? null, fpsEff: samplesInfo?.effective ?? null,
+    thr: `A/B band 0.45–2.2 · flight window 0.10–1.20 s${rep?.thrCm ? ` · clearance line ${(+rep.thrCm).toFixed(1)} cm` : ""}`
   };
 }
 function saveSession(rep) {
@@ -2893,10 +2909,16 @@ function saveSession(rep) {
        evidence is thrown away and the disagreement can never be diagnosed. */
     subs: rep.subs,
     reps: Array.isArray(rep.reps) ? rep.reps.length : null,
+    /* Event frames travel with the record (workbook verification plan): the takeoff,
+       landing and apex clip-seconds are what the height was timed between, so a rater
+       can be pointed at the exact frames without the app being open. */
+    ev: rep.ev ? Object.entries(rep.ev).filter(([, v]) => Number.isFinite(+v))
+      .map(([k, v]) => `${k.replace(/T$/, "")}@${(+v).toFixed(3)}s`).join(" | ") : "",
+    iso: new Date().toISOString(),   // sortable UTC stamp, the companion to the locale string in `date`
     key: rep.metrics
       .filter(([k]) => /^(Jump height \(scored\)|Height A|Height B|Position|Reps detected|Elbow angle @ bottom|Hip line deviation|Knee angle @ bottom|Descent time)/.test(k))
       .slice(0, 4).map(([k, v]) => `${k}: ${v}`),
-    prov: currentProv()
+    prov: currentProv(rep)
   };
   const s = loadSessions();
   s.push(rec);
@@ -3809,6 +3831,7 @@ function renderReport(rep) {
     /* Lead with what could NOT be measured, and say what happens next — a
        number on an unverified jump is worse than no number. */
     $("scoreBig").textContent = "—";
+    if (/Jump/.test(rep.mode || "")) {
     $("gradeLabel").textContent = `${rep.mode} · no grade — jump height unavailable`;
     /* The withheld grade must come with its own way out, right here at the
        headline — a paragraph telling you about a panel you have to find
@@ -3821,6 +3844,13 @@ function renderReport(rep) {
       $("reviewPanel").scrollIntoView({ behavior: "smooth", block: "center" });
       status("Step to the frame where the feet LEAVE the floor → press ▲ takeoff. Then the first frame the foot is back down → ▼ landing. Then press ▶ Analyze again — it reuses the pose data and re-scores in seconds.");
     };
+    } else {
+      /* Other modes can withhold too: a burpee clip with zero complete chains
+         used to still print a composite, and a good push-up half carried an
+         unfinished chain to a B. The halves stay on screen, labeled as halves. */
+      $("gradeLabel").textContent = `${rep.mode} · no grade — ${(rep.noGrade || "measurement unavailable").split(" — ")[0]}`;
+      $("scoreSummary").textContent = `${rep.noGrade || "Measurement unavailable"}. No composite grade is given, because every figure a chain grade would rest on presumes links this clip never showed. The sub-scores and cues below are the parts this clip still supports, each labeled with what it is worth — partials, not a burpee grade. Retake: one uncut rep showing every link — floor phase → push-up → feet recovered → jump — whole body in frame from the side.`;
+    }
   } else {
     $("scoreBig").textContent = rep.score;
     $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
@@ -3854,7 +3884,7 @@ function renderReport(rep) {
      Rather than promise precision, the app MEASURES its own spread on the video
      you keep re-running and says what a real change has to clear. */
   if (videoName) {
-    const prov0 = currentProv();
+    const prov0 = currentProv(rep);
     const prior = loadSessions()
       .filter(x => x.mode === rep.mode && x.file === videoName && Number.isFinite(x.score) &&
         provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0)
@@ -3927,7 +3957,7 @@ function renderReport(rep) {
      left out by statement, never guessed. */
   try {
     if (rep.score != null) {
-      const prov0 = currentProv();
+      const prov0 = currentProv(rep);
       const prior = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) &&
         provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0).slice(-5);
       if (!prior.length) {
@@ -4533,9 +4563,12 @@ $("pdfBtn").onclick = async () => {
     if (r.score == null) {
       doc.text("—", M + 6, y + 17.5);
       doc.setFontSize(11);
-      doc.text(pdfSafe("no grade — jump height unavailable"), 46, y + 11.5);
+      doc.text(pdfSafe(/Jump/.test(r.mode || "") ? "no grade — jump height unavailable"
+        : `no grade — ${(r.noGrade || "measurement unavailable").split(" — ")[0]}`), 46, y + 11.5);
       doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); setText(sub);
-      doc.text(wrap("Jump height unavailable · Review takeoff and landing: no validated flight phase, so no composite grade is given and every estimate that depends on the rejected measurement is withheld. The sub-scores and cues below are what this clip still supports.", W - 2 * M - 36), 46, y + 17);
+      doc.text(wrap(/Jump/.test(r.mode || "")
+        ? "Jump height unavailable · Review takeoff and landing: no validated flight phase, so no composite grade is given and every estimate that depends on the rejected measurement is withheld. The sub-scores and cues below are what this clip still supports."
+        : `${r.noGrade || "Measurement unavailable"}. No composite grade is given; the sub-scores and cues below are the parts this clip still supports, labeled as partials — an incomplete chain is not a burpee grade.`, W - 2 * M - 36), 46, y + 17);
     } else {
       doc.text(String(r.score), M + 6, y + 17.5);
       doc.setFontSize(12);
