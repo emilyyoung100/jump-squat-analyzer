@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.8 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.9 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -86,6 +86,11 @@ document.querySelectorAll(".tab").forEach(btn => {
        re-analyzing the same clip stays fast) and wipe the painted skeleton. */
     if (prevTab !== activeTab && prevTab !== "guide" && activeTab !== "guide") {
       samples = []; samplesInfo = null;
+      /* clearRect obeys the canvas transform, and the last paint left a scaled,
+         offset one in place — clearing without resetting it only wipes part of
+         the old skeleton, which then reappears the moment the overlay un-hides.
+         Reset to identity FIRST, then clear the true full canvas. */
+      octx.setTransform(1, 0, 0, 1, 0, 0);
       octx.clearRect(0, 0, overlay.width, overlay.height);
       overlay.classList.add("hidden");
       $("reviewPanel").classList.add("hidden");
@@ -4161,7 +4166,10 @@ srcVideo.addEventListener("timeupdate", () => {
   // (skipped while the clip exporter owns the playhead)
   if (clipRecording) return;
   if (w && !srcVideo.paused && srcVideo.currentTime > w.to) srcVideo.currentTime = w.from;
-  overlay.classList.remove("hidden");
+  /* Only earn the right to show the overlay when there IS an analysis behind it:
+     after a mode switch cleared the samples, playing the raw clip must not
+     re-reveal the overlay canvas (a leftover paint would flash back). */
+  if (samples.length) overlay.classList.remove("hidden");
 });
 /* Repaint the skeleton on every animation frame while playing: timeupdate is
    far too slow (~4-15 Hz) to look attached to a 30-120 fps video. When the
