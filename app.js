@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.7 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.8 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -64,6 +64,7 @@ let mediaRecorder = null, camStream = null;
 ========================================================= */
 document.querySelectorAll(".tab").forEach(btn => {
   btn.onclick = () => {
+    const prevTab = activeTab;
     document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     activeTab = btn.dataset.tab;
@@ -78,7 +79,19 @@ document.querySelectorAll(".tab").forEach(btn => {
     $("pushupVariantRow").classList.toggle("hidden", activeTab !== "pushup");
     $("burpeeVariantRow").classList.toggle("hidden", activeTab !== "burpee");
     $("squatProtocolRow").classList.toggle("hidden", activeTab !== "squat");
-    $("results").classList.toggle("hidden", !lastReport || activeTab === "guide");
+    /* A report, a skeleton overlay and a trim window belong to the MODE that made
+       them. Carrying a push-up's overlay and numbers under the Jump Squat header
+       reads as a bug — and invites reading one mode's results as another's. On a
+       real mode switch, clear the working pass (the pose cache survives, so
+       re-analyzing the same clip stays fast) and wipe the painted skeleton. */
+    if (prevTab !== activeTab && prevTab !== "guide" && activeTab !== "guide") {
+      samples = []; samplesInfo = null;
+      octx.clearRect(0, 0, overlay.width, overlay.height);
+      overlay.classList.add("hidden");
+      $("reviewPanel").classList.add("hidden");
+      status(`Switched to ${btn.textContent.replace(/^\S+\s/, "")} — the previous mode's overlay and report are cleared. Press ▶ Analyze to measure this clip in the new mode (the pose pass may reuse the tracked landmarks, so it is fast).`);
+    }
+    $("results").classList.toggle("hidden", !lastReport || lastReport.tab !== activeTab || activeTab === "guide");
   };
 });
 
@@ -4934,6 +4947,7 @@ $("analyzeBtn").onclick = async () => {
       : aMode === "squat" ? analyzeSquat(samples, cfg)
       : aMode === "burpee" ? analyzeBurpee(samples, cfg)
       : analyzeJump(samples, { ...cfg, view: cfg.view });
+    lastReport.tab = aMode;   // which tab made this report — the tab switcher only shows a report on its own tab
     lastReport.gate = gate;
     {
       const lines = [...gate.warns.map(w => "⚠ " + w), ...gate.unavailable.map(u => "Not fully supported: " + u + ".")];
