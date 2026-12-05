@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.5 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.6 · 2026-12-04";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1297,18 +1297,31 @@ function analyzeJump(samples, cfg) {
   const depthScore = depthCm < 5 ? 10 : ramp(knee, [[50, 68], [62, 84], [80, 98], [95, 100], [110, 99], [122, 80], [132, 48], [146, 28]]);
   const extScore = clamp01(((extHip + extKnee) / 2 - 140) / 35) * 100;
   const trunkScore = ramp(Math.abs(leanTakeoff), [[0, 72], [7, 88], [14, 100], [42, 100], [52, 80], [70, 58]]);
-  const headScore = headTilt === null ? 80 : ramp(headTilt, [[0, 100], [15, 97], [26, 80], [42, 58], [60, 45]]);
+  const headScore = headTilt === null ? null : ramp(headTilt, [[0, 100], [15, 97], [26, 80], [42, 58], [60, 45]]);
   const stanceScore = ramp(Math.abs(stanceCm - shW), [[0, 100], [9, 93], [15, 72], [26, 55], [40, 45]]);
+
+  /* What the camera could not see must not score. These visibility medians decide
+     whether the arms and legs were readable enough to judge at all; a landmark
+     with no `.v` reported no confidence and is treated as visible. */
+  const wristVis = med(samples.map(s => Math.max(s.pts[LM.L_WRI].v ?? 1, s.pts[LM.R_WRI].v ?? 1)));
+  const ankleVis = med(samples.map(s => Math.min(s.pts[LM.L_ANK].v ?? 1, s.pts[LM.R_ANK].v ?? 1)));
 
   const subs = {
     "Explosiveness / jump height": Math.round(heightScore),
     "Squat depth": Math.round(depthScore),
     "Full extension at takeoff": Math.round(extScore),
-    "Trunk & head position": Math.round((trunkScore + headScore) / 2),
-    "Arm drive & symmetry": Math.round((clamp01(Math.max(armL, armR) / 45) * 100 + armSym) / 2),
-    "Leg symmetry": Math.round(legSym),
+    /* A feature the clip cannot support becomes n/a with a stated reason (subNotes),
+       never a padded number: head unseen scores the trunk alone, and wrists or ankles
+       too occluded to read take their sub-score out of the composite entirely. */
+    "Trunk & head position": headTilt === null ? Math.round(trunkScore) : Math.round((trunkScore + headScore) / 2),
+    "Arm drive & symmetry": wristVis < 0.5 ? null : Math.round((clamp01(Math.max(armL, armR) / 45) * 100 + armSym) / 2),
+    "Leg symmetry": ankleVis < 0.5 ? null : Math.round(legSym),
     "Stance width": Math.round(stanceScore)
   };
+  const subNotes = {};
+  if (headTilt === null) subNotes["Trunk & head position"] = "head not visible in this clip — scored on trunk position alone";
+  if (wristVis < 0.5) subNotes["Arm drive & symmetry"] = `wrists only ${(wristVis * 100).toFixed(0)}% visible — arm swing unreadable`;
+  if (ankleVis < 0.5) subNotes["Leg symmetry"] = `ankles only ${(ankleVis * 100).toFixed(0)}% visible — leg drive unreadable`;
   const weights = { 0: .28, 1: .15, 2: .15, 3: .12, 4: .12, 5: .12, 6: .06 };
   /* A sub-score that CANNOT be measured in this clip is null, not zero: it is
      dropped from the composite and its weight folded into the sub-scores that
@@ -1327,7 +1340,6 @@ function analyzeJump(samples, cfg) {
      and an "S — Elite" grade while never detecting a flight phase. Angles still
      measure fine, so the mechanics stay reported — but the score must not pretend
      to be a verdict on explosiveness. */
-  const ankleVis = med(samples.map(s => Math.min(s.pts[LM.L_ANK].v ?? 1, s.pts[LM.R_ANK].v ?? 1)));
   const riseMax = Math.max(...footUp);
   /* Naming the real reason beats a generic "could not measure". */
   const walking = airborneFrac > 0.45;
@@ -1359,6 +1371,7 @@ function analyzeJump(samples, cfg) {
        composite (rep.score) is withheld entirely: no grade on an unverified
        jump, only the mechanics this clip can genuinely support. */
     subs["Explosiveness / jump height"] = null;
+    subNotes["Explosiveness / jump height"] = "no validated flight phase — see the height caveat above the score";
     score = foldScore(subs);
   }
 
@@ -1459,6 +1472,7 @@ function analyzeJump(samples, cfg) {
   /* Why there is no grade, in the report's own words, carried on the report so the
      saved session record can say the same thing the screen says. */
   rep.noGrade = heightTrusted ? null : whyNoFlight;
+  rep.subNotes = subNotes;   // why each n/a sub-score is n/a, shown on screen, in the PDF and the txt export
   rep.perspective = jumpPerspective(jumpCm, cfg, bench, levelExp);
   /* The movement-curve graph has to be drawn on the SAME yardstick the score
      uses, or the picture and the numbers disagree: hipHm is hip height above
@@ -2028,7 +2042,17 @@ function analyzeBurpee(samples, cfg) {
     ["Chain completion", Math.round(done / rows.length * 100), .10]
   ];
   const subs = {};
-  for (const [k, v] of parts) subs[k] = v === null ? 0 : v;
+  /* A component with NOTHING measured stays null — shown as n/a with its reason —
+     never a 0, which a bar chart would render as "measured, and measured terribly".
+     Chain completion always measures, so it is always a number. */
+  const whyMissing = {
+    "Push-up depth": "no floor (plank or knees) phase in this clip — nothing to read elbow depth from",
+    "Jump (flight)": "no flight passed validation — no height to score",
+    "Floor→air speed": "no floor phase followed by a jump — nothing to time",
+    "Plank line": "no floor phase in this clip — no body line to read"
+  };
+  const subNotes = {};
+  for (const [k, v] of parts) { subs[k] = v; if (v === null) subNotes[k] = whyMissing[k] || "not measurable in this clip"; }
   const wSum = parts.reduce((t, [, v, w]) => t + (v === null ? 0 : w), 0) || 1;
   const score = Math.round(parts.reduce((t, [, v, w]) => t + (v === null ? 0 : v * w), 0) / wSum);
   /* Checklist §2: an incomplete chain cannot earn a misleading overall grade. Chain
@@ -2101,6 +2125,7 @@ function analyzeBurpee(samples, cfg) {
   rep.noGrade = noChain
     ? `${rows.length} chain${rows.length === 1 ? "" : "s"} attempted, none completed all five rules — an incomplete chain earns no overall grade`
     : null;
+  rep.subNotes = subNotes;
   rep.perspective = [
     { tier: "info", txt: `Burpee chain: floor phase → push-up → feet recovered → jump. ${rows.length} chain${rows.length === 1 ? "" : "s"} found, ${done} met all five rules (push-up to ~90°, transition under ~2 s, real flight, ${variant === "knee" ? "knee→hip→shoulder line" : "plank line"}, no missing link). This is the one mode that REQUIRES a mixed clip — it grades the transitions, so do not cut between exercises here.` },
     { tier: "info", txt: "Flight time is timed with the SAME sub-frame interpolated events as the Jump tab (one shared timer across modes) — the same jump run through either tab yields the same flight time. Transitions are measured floor-phase-end to takeoff — the clock that burpee scoring actually rewards." },
@@ -2461,17 +2486,18 @@ function analyzePushUp(samples, cfg) {
     ? ramp(topMed, [[120, 34], [145, 62], [160, 84], [172, 100]])
     : ramp(med(geom.map(g => g.topResidual).filter(Number.isFinite)), [[0.005, 100], [0.02, 86], [0.05, 62], [0.10, 34]]);
   const symScore = armReadable ? clamp01(1 - symmetry / 25) * 100 : NaN;
-  const tempoScore = Number.isFinite(tempo) ? ramp(tempo, [[0.3, 50], [0.75, 70], [1.1, 100], [4.6, 100], [6, 80], [9, 70]]) : 80;
+  const tempoScore = Number.isFinite(tempo) ? ramp(tempo, [[0.3, 50], [0.75, 70], [1.1, 100], [4.6, 100], [6, 80], [9, 70]]) : null;
   const subs = {
     "Depth (elbow @ bottom)": Math.round(depthScore),
     "Body line (chord offset)": Math.round(lineScore),
     "Smoothness (wobble + break)": smoothScore,
     "Lockout at top": Math.round(lockScore),
     "Left/right symmetry": Number.isFinite(symScore) ? Math.round(symScore) : null,
-    "Tempo control": Math.round(tempoScore)
+    "Tempo control": tempoScore === null ? null : Math.round(tempoScore)
   };
   const parts = [[depthScore, .30], [lineScore, .25], [smoothScore, .15], [lockScore, .10],
-                 [Number.isFinite(symScore) ? symScore : 0, Number.isFinite(symScore) ? .10 : 0], [tempoScore, .10]];
+                 [Number.isFinite(symScore) ? symScore : 0, Number.isFinite(symScore) ? .10 : 0],
+                 [tempoScore ?? 0, tempoScore === null ? 0 : .10]];
   const score = Math.round(parts.reduce((s, pv) => s + pv[0] * pv[1], 0) / parts.reduce((s, pv) => s + pv[1], 0));
 
   /* ── STEP 7 · the report ─────────────────────────────────────────────────── */
@@ -2500,6 +2526,11 @@ function analyzePushUp(samples, cfg) {
   const rule = { ...PUSH_RULE, topGateUsed: (cfg.incline ? PUSH_RULE_INCLINE : PUSH_RULE.topGate), support: supKind, scale: Lpx };
   const rep = {
     mode: measured === "knee" ? "Push-up form — knee variation" : "Push-up form", score, subs, rule,
+    /* why each n/a is n/a — shown on hover (screen), printed (PDF), exported (txt/CSV context) */
+    subNotes: {
+      ...(tempoScore === null ? { "Tempo control": "rep timing not detectable in this clip" } : {}),
+      ...(Number.isFinite(symScore) ? {} : { "Left/right symmetry": "arms not readable from this view — L/R comparison unjudgeable" })
+    },
     metrics: [
       ...trimMetrics(),
       ["Position", measured === "knee" ? "Knee variation" : "Standard (toes)",
@@ -2779,7 +2810,7 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.9.1";
+const RULES_VERSION = "rules-0.9.2";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,
@@ -3861,7 +3892,7 @@ function renderReport(rep) {
      than as a zero-length bar that reads like a catastrophic score. */
   $("subscores").innerHTML = Object.entries(rep.subs).map(([k, v]) =>
     v == null
-      ? `<div class="sub"><span>${k}</span><div class="bar"><div class="fill" style="width:0"></div></div><b title="not measurable in this clip — its weight was folded into the other sub-scores">n/a</b></div>`
+      ? `<div class="sub"><span>${k}</span><div class="bar"><div class="fill" style="width:0"></div></div><b title="${String(rep.subNotes?.[k] || "not measurable in this clip — its weight was folded into the other sub-scores").replace(/"/g, "'")}" style="cursor:help">n/a</b></div>`
       : `<div class="sub"><span>${k}</span><div class="bar"><div class="fill ${v>=80?'g':v>=60?'y':'r'}" style="width:${v}%"></div></div><b>${v}</b></div>`).join("");
 
   $("perspective").innerHTML = rep.perspective.map(r =>
@@ -4378,7 +4409,7 @@ $("exportBtn").onclick = () => {
     samplesInfo ? `Sampling: ${samplesInfo.frames} poses @ ~${samplesInfo.effective} fps (source ${samplesInfo.source || "unknown"} fps)` +
       (samplesInfo.trim ? ` · window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s dead time cut, ${samplesInfo.trim.how})` : "") : "",
     `Score: ${r.score}/100`, "",
-    "SUB-SCORES", ...Object.entries(r.subs).map(([k, v]) => `  ${k}: ${v == null ? "not measured here (weight folded into the rest)" : v}`), "",
+    "SUB-SCORES", ...Object.entries(r.subs).map(([k, v]) => `  ${k}: ${v == null ? `not measured here${r.subNotes?.[k] ? " — " + r.subNotes[k] : ""} (weight folded into the rest)` : v}`), "",
     "METRICS", ...r.metrics.map(([k, v, n]) => `  ${k}: ${v} ${n ? "(" + n + ")" : ""}`), "",
     "PERSPECTIVE", ...r.perspective.map(p => "  • " + p.txt), "",
     "COACHING FEEDBACK", ...r.feedback.map(f => `  [${f.level.toUpperCase()}] ${f.area}: ${f.tip}`)
@@ -4588,7 +4619,7 @@ $("pdfBtn").onclick = async () => {
       doc.text(pdfSafe(k), M, y + 3.6);
       if (v == null) {
         doc.setFont("helvetica", "italic"); setText([120, 113, 108]);
-        doc.text("not measured — its weight was folded into the other sub-scores", barX, y + 3.6);
+        doc.text(pdfSafe("not measured — " + (r.subNotes?.[k] || "its weight was folded into the other sub-scores")), barX, y + 3.6);
         y += 7; continue;
       }
       setFill([226, 232, 240]); doc.roundedRect(barX, y, barW, 4, 2, 2, "F");
