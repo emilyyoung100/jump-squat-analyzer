@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.10 · 2026-12-04";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.11 · 2026-12-06";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -782,6 +782,10 @@ async function sampleVideo(fpsReq, mode, doTrim) {
   const budgetMs = Math.min(300000, Math.max(45000, dur * 4000));
   const wall0 = performance.now();
   const all = await collectSamples({ stride, from: 0, to: dur, label: "Tracking pose…", budgetMs });
+  /* Wall time of the landmarking pass itself, kept for the exported record
+     (workbook TODO[ENG-04]): processing time per device class is only publishable
+     if every trial writes it down while it is being measured. */
+  const trackMs = Math.round(performance.now() - wall0);
   if (cancelRequested) return [];
 
   /* One forward playthrough gives us both the frames and the map of where the rep
@@ -835,7 +839,8 @@ async function sampleVideo(fpsReq, mode, doTrim) {
        reached the end of the clip is a hole in the measurement, and a report that does not
        say so can read as a verdict on a whole set when it describes the first two seconds. */
     passFrom: all.length ? all[0].t : 0, passTo: all.length ? all.at(-1).t : 0, passTarget: dur,
-    budgetMs
+    budgetMs,
+    trackMs,   // wall seconds the landmarking pass took on THIS machine — travels into the session CSV (ENG-04)
   };
   return out;
 }
@@ -2851,7 +2856,7 @@ const RULES_VERSION = "rules-0.9.2";
    so it cannot go stale again. */
 {
   const buildLine = document.querySelector("footer .build");
-  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} · height methods A/B + agreement check · athlete-confirmed takeoff/landing · cue→frame evidence · local history + CSV record · sampling to 240 fps · auto-trim ✂`;
+  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} · height methods A/B + agreement check · athlete-confirmed takeoff/landing · cue→frame evidence · local history + CSV record · raw trial export · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂`;
 }
 
 /* A deliberately COARSE device/browser tag. The verification plan asks for the same
@@ -2911,10 +2916,10 @@ function repeatability(sessions, mode, prov0, current) {
 function sessionsCsv(sessions) {
   const cell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const subKeys = [...new Set((sessions || []).flatMap(x => Object.keys(x.subs || {})))];
-  const head = ["date", "mode", "score", "reason (blank score = analyzed, not graded)", "video", "reps counted"]
+  const head = ["date", "mode", "score", "reason (blank score = analyzed, not graded)", "video", "reps counted", "processing time (this machine)"]
     .concat(Object.values(PROV_LABEL)).concat(subKeys.map(k => "sub-score: " + k))
     .concat(["key metrics", "event frames (clip s)", "timestamp (UTC, sortable)"]);
-  const rows = (sessions || []).map(x => [x.date ?? "", x.mode ?? "", x.score ?? "", x.why ?? "", x.file ?? "", x.reps ?? ""]
+  const rows = (sessions || []).map(x => [x.date ?? "", x.mode ?? "", x.score ?? "", x.why ?? "", x.file ?? "", x.reps ?? "", x.proc ?? ""]
     .concat(Object.keys(PROV_LABEL).map(k => x.prov?.[k] ?? ""))
     .concat(subKeys.map(k => x.subs?.[k] ?? ""))
     .concat([(x.key || []).join(" | "), x.ev ?? "", x.iso ?? ""]));
@@ -2980,6 +2985,12 @@ function saveSession(rep) {
     ev: rep.ev ? Object.entries(rep.ev).filter(([, v]) => Number.isFinite(+v))
       .map(([k, v]) => `${k.replace(/T$/, "")}@${(+v).toFixed(3)}s`).join(" | ") : "",
     iso: new Date().toISOString(),   // sortable UTC stamp, the companion to the locale string in `date`
+    /* Processing time per device class (TODO[ENG-04]): the track column is the
+       landmarking pass on this machine, the total includes decoding, scoring and
+       report build — the number a school needs before trusting a class period. */
+    proc: samplesInfo?.trackMs != null
+      ? `${(samplesInfo.trackMs / 1000).toFixed(1)} s track${rep.procMs != null ? ` / ${(rep.procMs / 1000).toFixed(1)} s total` : ""}`
+      : "",
     key: rep.metrics
       .filter(([k]) => /^(Jump height \(scored\)|Height A|Height B|Position|Reps detected|Elbow angle @ bottom|Hip line deviation|Knee angle @ bottom|Descent time)/.test(k))
       .slice(0, 4).map(([k, v]) => `${k}: ${v}`),
@@ -2988,6 +2999,10 @@ function saveSession(rep) {
   const s = loadSessions();
   s.push(rec);
   try { localStorage.setItem(SESSIONS_KEY, JSON.stringify(s.slice(-60))); } catch { /* storage blocked or full — history is optional, analysis is not */ }
+  /* An analyzed-but-ungraded attempt belongs in the failure ledger too — the
+     trial-flow denominator counts it whether it failed pre-analysis or post. */
+  if (rec.score == null) logFailure(rep.mode, rec.why, "analyzed, no grade — " + (rep.noGrade || "measurement unavailable").split(/[.·—]/)[0].trim());
+  renderFailures();
 }
 function renderHistory(rep) {
   const box = $("historyList");
@@ -3045,8 +3060,132 @@ $("csvHistBtn").onclick = () => {
 };
 $("clearHistBtn").onclick = () => {
   localStorage.removeItem(SESSIONS_KEY);
+  localStorage.removeItem(FAIL_KEY);
   if (lastReport) renderHistory(lastReport);
-  status("Session history cleared.");
+  renderFailures();
+  status("Session history and failure log cleared.");
+};
+
+/* ── Failure ledger (workbook TODO[ENG-06], the lite version) ─────────────
+   Every attempt that ran and did NOT produce a number is a data point: the
+   failure gallery the workbook asks for is, at minimum, a labelled list of
+   which pipeline failure hit which trial, and counts as a fraction of the
+   attempts this device actually made. Causes carry the gallery's own names
+   (occlusion, wrong view, undecodable file…) where the message lets us tell,
+   and are labelled honest when it does not. Stored locally like everything
+   else; exports beside the session CSV. */
+const FAIL_KEY = "jumplab.failures.v1";
+const loadFailures = () => { try { return JSON.parse(localStorage.getItem(FAIL_KEY)) || []; } catch { return []; } };
+function classifyFailure(msg) {
+  const m = String(msg || "");
+  if (/Convert|HEVC|quicktime|no usable frames|no person was detected/i.test(m)) return "undecodable file or no person detected (🔁 Convert if iPhone .MOV)";
+  if (/not visible|visibility|confidence|joints? .*missing|could not be seen/i.test(m)) return "self-occlusion / joints below visibility";
+  if (/camera view|profile says|side view|front view/i.test(m)) return "wrong camera view";
+  if (/no complete repetition|no push-up reps|no lockout|no reps|repetition can be bounded|no flight/i.test(m)) return "event not detected (no rep/flight found)";
+  if (/time budget|over the \d+ ?s limit|frames\/s/i.test(m)) return "time budget exceeded (machine too slow for chosen rate)";
+  if (/graph|Packet timestamp|WASM/i.test(m)) return "pose runtime internal error";
+  if (/auto-trim/i.test(m)) return "auto-trim window cut the work";
+  if (/foot leaving the frame|out of frame|leaving the frame/i.test(m)) return "athlete left the frame";
+  if (/unexpected app error/i.test(m)) return "unexpected app error";
+  return "other — cause not named by the message";
+}
+function logFailure(mode, detail, forcedCause) {
+  const rec = {
+    iso: new Date().toISOString(), date: new Date().toLocaleString(),
+    mode: mode || activeTab || null, file: videoName || null,
+    cause: forcedCause || classifyFailure(detail),
+    detail: String(detail || "").slice(0, 400),
+    app: APP_VERSION, rules: RULES_VERSION, device: deviceTag(),
+  };
+  const f = loadFailures();
+  f.push(rec);
+  try { localStorage.setItem(FAIL_KEY, JSON.stringify(f.slice(-150))); } catch { /* the ledger is optional, the analysis is not */ }
+  return rec;
+}
+function failuresCsv(f) {
+  const cell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const head = ["date", "mode", "video", "cause", "what the app said", "app version", "scoring rules", "device & browser", "timestamp (UTC, sortable)"];
+  const rows = (f || []).map(x => [x.date ?? "", x.mode ?? "", x.file ?? "", x.cause ?? "", x.detail ?? "", x.app ?? "", x.rules ?? "", x.device ?? "", x.iso ?? ""]);
+  const meta = [
+    `JumpLab failure record - ${(f || []).length} failed or ungraded attempts, exported ${new Date().toLocaleString()}`,
+    `cause counts are a fraction of the attempts THIS device stored, not of every attempt ever made; a trial that scored fine is in the sessions CSV, not here`,
+  ];
+  return "\ufeff" + meta.map(m => cell(m)).join("\r\n") + "\r\n" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");
+}
+function renderFailures() {
+  const box = $("failList");
+  if (!box) return;
+  const f = loadFailures();
+  const nSessions = loadSessions().length;
+  if (!f.length) { box.innerHTML = ""; return; }
+  const counts = {};
+  for (const x of f) counts[x.cause] = (counts[x.cause] || 0) + 1;
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  const last = f.slice(-3).reverse();
+  box.innerHTML =
+    `<p class="note" style="margin:6px 0">${f.length} recent attempt${f.length > 1 ? "s" : ""} ran but earned no result — ${Math.round(f.length / Math.max(1, nSessions + f.length) * 100)}% of recorded attempts on this device. A failed trial is data, not a zero; the causes below name where the pipeline gave up.</p>` +
+    top.map(([c, n]) => `<div class="histrow"><span class="hsetup">⨯ ${c}</span><b>×${n}</b></div>`).join("") +
+    `<p class="note" style="margin:6px 0">Most recent:</p>` +
+    last.map(x => `<div class="histrow"><span class="hdate">${x.date}</span><span class="hsetup">${x.mode ?? "?"} · ${x.file ?? "clip"} — ${x.detail}</span></div>`).join("");
+}
+$("failCsvBtn").onclick = () => {
+  const f = loadFailures();
+  if (!f.length) { status("No failures on record — failed and ungraded attempts get logged here as they happen."); return; }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([failuresCsv(f)], { type: "text/csv" }));
+  a.download = "jumplab-failures.csv"; a.click();
+  status(`Exported ${f.length} failure records — the failure half of the trial flow, to sit beside the sessions CSV.`);
+};
+
+/* Raw trial record (workbook TODO[ENG-01], "one export file per trial"): the
+   landmarked frames themselves — the measurement's raw material — beside the
+   config, the sampling facts, the thresholds the numbers were timed against,
+   the event frames, and the score they produced. The sessions CSV is the
+   ledger of RESULTS; this is the per-trial provenance a rater or a later
+   analysis needs to re-derive every figure from the pixels, without the app.
+   Stays on the device until the user saves the file. */
+$("trialBtn").onclick = () => {
+  if (!samples.length || !lastReport) { status("Nothing to export yet — run an analysis first."); return; }
+  const round = (n, d = 3) => Number.isFinite(n) ? +n.toFixed(d) : n;
+  const json = JSON.stringify({
+    note: "JumpLab raw trial record — every landmarked frame the score was computed from, plus the config, sampling facts, thresholds and events that produced the reported numbers. One file per trial. Produced and stored by the user only; nothing was uploaded.",
+    meta: {
+      app: APP_VERSION, rules: RULES_VERSION, model: MODEL_NAME,
+      exported: new Date().toISOString(), video: videoName ?? null,
+      tab: lastReport.tab ?? null,
+    },
+    config: lastCfg ?? null,
+    provenance: currentProv(lastReport),
+    sampling: samplesInfo ?? null,
+    result: {
+      mode: lastReport.mode ?? null,
+      score: lastReport.score ?? null,
+      noGrade: lastReport.noGrade ?? null,
+      subs: lastReport.subs ?? null,
+      eventFrames: lastReport.ev ?? null,
+      clearanceLineCm: lastReport.thrCm ?? null,
+      manualMarks: lastCfg?.manual ?? null,
+      metrics: (lastReport.metrics ?? []).map(([k, v]) => ({ k, v })),
+      feedback: (lastReport.feedback ?? []).map(f => ({ level: f.level, area: f.area, t: f.t, tip: f.tip })),
+      qualityGate: lastReport.gate ? { view: lastReport.gate.view, blockers: lastReport.gate.blockers, warns: lastReport.gate.warns, unavailable: lastReport.gate.unavailable } : null,
+      processingMs: { track: samplesInfo?.trackMs ?? null, total: lastReport.procMs ?? null },
+    },
+    /* Frames: pixel landmarks (x, y in video px, v = MediaPipe visibility) and
+       the metric world landmarks, rounded to sub-decimal scales that carry no
+       information the score used. Coordinates are in the SAME window the score
+       used — if auto-trim cut the clip, samplesInfo.trim says where. */
+    frames: samples.map(s => ({
+      t: round(s.t),
+      pts: s.pts.map(p => ({ x: round(p.x, 1), y: round(p.y, 1), v: round(p.visibility ?? 1, 2) })),
+      world: s.world ? s.world.map(p => ({ x: round(p.x, 4), y: round(p.y, 4), z: round(p.z, 4) })) : null,
+    })),
+  }, (k, v) => (typeof v === "function" ? undefined : v));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+  a.download = `jumplab-trial-${lastReport.mode || activeTab || "clip"}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`;
+  a.click();
+  const kb = Math.round(json.length / 1024);
+  status(`Exported the raw trial — ${samples.length} landmarked frames (${kb} KB) with the thresholds and events that produced this score. Re-derivable offline; leaves your device only because you pressed the button.`);
 };
 
 /* ── Movement curve graphs: you vs. the ideal rep ─────────────────────────
@@ -4927,6 +5066,7 @@ $("analyzeBtn").onclick = async () => {
   if (running) return;              // two passes interleaving random seeks wreck both
   running = true;
   cancelRequested = false;
+  const runT0 = performance.now();   // whole-analysis wall time, saved with the session (ENG-04)
   $("analyzeBtn").disabled = true;
   $("cancelBtn").classList.remove("hidden");
   try {
@@ -4995,8 +5135,9 @@ $("analyzeBtn").onclick = async () => {
           : "Passed: full body in frame, required joints visible, framing stable, camera view matches the profile, and a complete repetition was recorded — this is the best data the clip can give."
       });
     }
+    lastReport.procMs = Math.round(performance.now() - runT0);   // stamped before saveSession reads it
     renderReport(lastReport);
-    status(`Done. Analyzed ${samples.length} poses at ~${samplesInfo.effective} fps` +
+    status(`Done. Analyzed ${samples.length} poses at ~${samplesInfo.effective} fps (${(lastReport.procMs / 1000).toFixed(1)} s on this machine)` +
       (samplesInfo.source ? ` (source: ${samplesInfo.source} fps)` : "") +
       (samplesInfo.capped ? ` — your ${samplesInfo.requested} fps choice was capped at the file's own frame rate.` : "") +
       (!samplesInfo.capped && samplesInfo.source && samplesInfo.effective && samplesInfo.effective < samplesInfo.source * 0.9
@@ -5018,6 +5159,9 @@ $("analyzeBtn").onclick = async () => {
       status(msg + (typeof e === "string" ? "" :
         " — unexpected app error (not a verdict on your footage). Ctrl+Shift+R to reload fresh code and press Analyze again; if it returns, the athlete leaving the frame mid-rep is the usual trigger and the next release will name it as such."), true);
     }
+    /* A run that ended in a message instead of a report still entered the trial
+       flow — it goes in the failure ledger with a named cause (user cancels don't). */
+    if (!/cancelled/i.test(msg)) { try { logFailure(activeTab, msg); renderFailures(); } catch { /* the ledger is optional */ } }
     console.error(e);
   } finally {
     running = false;
@@ -5028,6 +5172,7 @@ $("analyzeBtn").onclick = async () => {
 };
 
 initHeightSelects();
+try { renderFailures(); } catch { /* ledger panel not shown yet — it renders on the next result anyway */ }
 
 /* Diagnostics handle. app.js is a module, so nothing outside it — including a
    test harness or a developer console — can otherwise see what was measured.

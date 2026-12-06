@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.10" />
+<link rel="stylesheet" href="style.css?v=0.9.11" />
 </head>
 <body>
 <header>
@@ -217,7 +217,9 @@
       <div id="historyList"></div>
       <p class="note" style="margin-top:10px">Scores compare honestly only between <b>equivalent</b> sessions. Any row listing setup changes (camera view, position filter, calibration height, frame rate, scoring rule set, app build, device…) had a different setup — treat its delta as indicative, not a measured change. Until the app has two or more of your sessions on <b>different days</b>, the change threshold it quotes is its own default assumption; after that it is measured from your own repeats. Attempts that earned no grade are kept in the record as blank scores with their reason — an unfinished trial is data, not a zero.</p>
       <button id="csvHistBtn" class="btn ghost">⬇ Export sessions (.csv)</button>
+      <button id="failCsvBtn" class="btn ghost">🗂 Export failure log (.csv)</button>
       <button id="clearHistBtn" class="btn ghost">🗑 Clear history</button>
+      <div id="failList"></div>
       <p class="note">The CSV is the exportable result record: every session with its score — or the reason it had none — plus sub-scores, the video name, and every setup column (scoring rule set, app build, pose model, camera view, calibration height, frame rates, device). Open it in a spreadsheet to check the app's counts and scores against what you recorded by hand.</p>
     </div>
 
@@ -226,6 +228,8 @@
       <button id="clipBtn" class="btn ghost">🎬 Download analyzed clip (video)</button>
       <label class="fps"><input type="checkbox" id="clipVertical" class="chk"> ↕ Vertical 9:16 crop that follows the subject (phone-friendly — zooms to the athlete)</label>
       <button id="exportBtn" class="btn ghost">⬇ Export report (.txt)</button>
+      <button id="trialBtn" class="btn ghost">🧬 Export trial data (.json)</button>
+      <p class="note">The trial export is the raw record behind the score: every landmarked frame the number was computed from (pixel landmarks, visibility, metric world points), the frame times, the detected takeoff/landing, the clearance line and thresholds, and the exact clip window left after auto-trim. It is what lets a coach, a rater, or next month's version of you re-derive the height from the pixels without this app open.</p>
       <p class="note">The clip export plays the analyzed window once in real time and saves it with the skeleton, rep flags and event markers burned in — only the frames the score was computed from. By default it keeps the exact framing you see when pressing play. Tick the ↕ box only if you want a tall 9:16 phone clip that zooms to follow the athlete. Keep this tab visible while it records.</p>
     </div>
   </section>
@@ -335,9 +339,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.10 · scoring rules rules-0.9.2 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.11 · scoring rules rules-0.9.2 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.10"></script>
+<script type="module" src="app.js?v=0.9.11"></script>
 </body>
 </html>
