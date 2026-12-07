@@ -1,0 +1,203 @@
+/* Regression tests for the burpee chain analyzer (analyzeBurpee), written after the
+   "only the push-up got graded, the jump came back n/a" field report. Three defects
+   could each zero the jump half while leaving the push-up half scoring normally, and
+   all three are pinned here:
+
+     1. FLOOR LINE — the median of the observed foot-lowest point floats up off the
+        floor when many plank frames lose their feet to occlusion (footLowY falls back
+        to the ankle, 10+ cm above the floor); every jump height is then measured from
+        a line in mid-air and nothing trips the airborne test. The 80th percentile must
+        keep the floor on the floor.
+     2. PAIRING — a forward-lean takeoff keeps torso tilt over the floor threshold
+        through the flight, merging the jump into the floor run; the flight used to
+        require starting AFTER the tilt run ended, so it paired with nothing. A floor
+        phase now ends at the last foot-contact frame, and the transition clock starts
+        there too.
+     3. STRAY JUMPS — a flight with no plank before it is still a measured flight: it
+        must report its flight time and height (while still being refused as a chain).
+
+   Same honest bridge as the other tests: the shipped functions are lifted out of
+   app.js by source text, so these exercise the real analyzer. */
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const src = readFileSync(join(here, "..", "app.js"), "utf8");
+
+function grab(sig) {
+  const start = src.indexOf(sig);
+  if (start < 0) throw new Error("not found: " + sig);
+  let i = src.indexOf("{", start), depth = 0;
+  for (; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") { depth--; if (!depth) return src.slice(start, i + 1); }
+  }
+  throw new Error("unbalanced: " + sig);
+}
+
+const LM = {
+  NOSE: 0, L_EAR: 7, R_EAR: 8, L_SHO: 11, R_SHO: 12, L_ELB: 13, R_ELB: 14, L_WRI: 15, R_WRI: 16,
+  L_HIP: 23, R_HIP: 24, L_KNE: 25, R_KNE: 26, L_ANK: 27, R_ANK: 28,
+  L_HEE: 29, R_HEE: 30, L_FOO: 31, R_FOO: 32
+};
+const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|GRAV|flightThrM)\b/;
+const FNS = ["function footLowY(pts)", "function ang(a, b, c)", "function smooth(a, w = 5)",
+             "function bodyScale(samples, heightCm)",
+             "function subFrameEdge(samples, trace, a, b, level)",
+             "function flightHeightM(tFlightSec)", "function clearanceBiasM(thrM, tFlightSec)",
+             "function standLineOf(vals, nearAir, fallback = NaN)",
+             "function ramp(x, pts)", "function analyzeBurpee(samples, cfg)"];
+const body = [
+  ...src.split(/\r?\n/).filter(l => CONSTANTS.test(l)),
+  ...FNS.map(grab),
+  "return { analyzeBurpee };"
+].join("\n");
+const { analyzeBurpee } = new Function("LM", "trimMetrics", "showIn", "showCm",
+  '"use strict";' + body)(LM, () => [], cm => (cm / 2.54).toFixed(1) + " in", cm => cm.toFixed(1) + " cm");
+
+const CFG = o => Object.assign({ heightCm: 168, timeScale: 1, variant: "auto" }, o);
+let failed = 0;
+function check(name, cond, got) {
+  console.log(`${cond ? "PASS" : "FAIL"}  ${name}${cond ? "" : "   got: " + JSON.stringify(got)}`);
+  if (!cond) failed++;
+}
+
+/* ── synthetic side-view burpees ─────────────────────────────────────────────
+   Floor at y=300 px. Standing body = nose→shoulder 18 px + shoulder→ankle 162 px
+   = 180 px for 168 cm → ppm ≈ 107, so the clearance line flightThrM(168)=7.6 cm
+   ≈ 8.1 px and the jump's 14 px apex rise clears it for ~0.33 s by construction.
+   Plank: shoulders (80,272) → ankles (265,288) with the hip ON that chord (sag 0),
+   toes/heels planted at y=300, bottom frames give a ~82° elbow. The jump rise
+   profile [0,6,12,14,12,6,0] px is symmetric, so the sub-frame edges land the
+   flight at ≈330 ms. */
+const P = (x, y, v = 1) => ({ x, y, v });
+const FLOOR = 300;
+const base = () => Array.from({ length: 33 }, () => P(0, 0, 0));
+
+function standPose() {
+  const p = base();
+  p[0] = P(100, 120); p[7] = P(98, 124, .8); p[8] = P(102, 124, .6);
+  p[11] = P(100, 138, .9); p[12] = P(100, 138, .7);
+  p[13] = P(100, 175, .9); p[14] = P(100, 175, .7);
+  p[15] = P(100, 210, .9); p[16] = P(100, 210, .7);
+  p[23] = P(100, 192, .9); p[24] = P(100, 192, .7);
+  p[25] = P(102, 246, .9); p[26] = P(102, 246, .7);
+  p[27] = P(100, 300, .9); p[28] = P(100, 300, .7);
+  p[29] = P(94, 300, .8); p[30] = P(94, 300, .6);
+  p[31] = P(110, 299, .8); p[32] = P(110, 299, .6);
+  return p;
+}
+function plankPose(bottom) {
+  const p = base();
+  p[0] = P(72, 268); p[7] = P(74, 270, .8); p[8] = P(74, 270, .6);
+  p[11] = P(80, 272, .9); p[12] = P(80, 272, .7);
+  p[13] = bottom ? P(96, 288, .9) : P(80, 286, .9); p[14] = bottom ? P(96, 288, .7) : P(80, 286, .7);
+  p[15] = P(80, 300, .9); p[16] = P(80, 300, .7);
+  p[23] = P(150, 278, .9); p[24] = P(150, 278, .7);
+  p[25] = P(210, 285, .9); p[26] = P(210, 285, .7);
+  p[27] = P(265, 288, .9); p[28] = P(265, 288, .7);
+  p[29] = P(268, 300, .8); p[30] = P(268, 300, .6);
+  p[31] = P(276, 300, .8); p[32] = P(276, 300, .6);
+  return p;
+}
+/* jump frame at `rise` px of foot clearance; lean=true pitches the shoulders 90 px
+   ahead of the hip (tilt ≈ 72° > 60°) — a forward-lean takeoff the tilt detector
+   still calls "floor" while the feet are already off it. */
+function jumpPose(rise, lean) {
+  const p = base();
+  const hpx = 100, hpy = 192 - rise;
+  const shx = lean ? 190 : 100, shy = lean ? hpy - 30 : 138 - rise * 0.9;
+  p[0] = P(shx - 8, shy - 18); p[7] = P(shx - 6, shy - 14, .8); p[8] = P(shx - 6, shy - 14, .6);
+  p[11] = P(shx, shy, .9); p[12] = P(shx, shy, .7);
+  p[13] = P(shx, shy + 37, .9); p[14] = P(shx, shy + 37, .7);
+  p[15] = P(shx, shy + 72, .9); p[16] = P(shx, shy + 72, .7);
+  p[23] = P(hpx, hpy, .9); p[24] = P(hpx, hpy, .7);
+  p[25] = P(102, 246 - rise, .9); p[26] = P(102, 246 - rise, .7);
+  p[27] = P(100, 300 - rise, .9); p[28] = P(100, 300 - rise, .7);
+  p[29] = P(94, 300 - rise, .8); p[30] = P(94, 300 - rise, .6);
+  p[31] = P(110, 299 - rise, .8); p[32] = P(110, 299 - rise, .6);
+  return p;
+}
+/* crouch with the same forward pitch, feet ON the floor — part of the tilt run, not air */
+function leanCrouch() {
+  const p = base();
+  p[0] = P(182, 167); p[7] = P(184, 171, .8); p[8] = P(184, 171, .6);
+  p[11] = P(190, 185, .9); p[12] = P(190, 185, .7);
+  p[13] = P(190, 215, .9); p[14] = P(190, 215, .7);
+  p[15] = P(190, 240, .9); p[16] = P(190, 240, .7);
+  p[23] = P(100, 215, .9); p[24] = P(100, 215, .7);
+  p[25] = P(120, 258, .9); p[26] = P(120, 258, .7);
+  p[27] = P(100, 300, .9); p[28] = P(100, 300, .7);
+  p[29] = P(94, 300, .8); p[30] = P(94, 300, .6);
+  p[31] = P(110, 299, .8); p[32] = P(110, 299, .6);
+  return p;
+}
+
+const RISE = [0, 6, 12, 14, 12, 6, 0];
+function buildClip(opts = {}) {
+  const { reps = 2, occludePlankFeet = false, lean = false, withPlank = true } = opts;
+  const s = [];
+  const push = pts => { s.push({ t: s.length * 0.1, pts }); };
+  for (let i = 0; i < 6; i++) push(standPose());
+  for (let r = 0; r < reps; r++) {
+    if (withPlank) {
+      for (let i = 0; i < 20; i++) {
+        const p = plankPose(i >= 14);                 // last 6 frames: ~82° bottom
+        if (occludePlankFeet) for (const j of [29, 30, 31, 32]) p[j].v = 0;
+        push(p);
+      }
+    }
+    if (lean) { push(leanCrouch()); push(leanCrouch()); }
+    else if (withPlank) { push(standPose()); push(standPose()); push(standPose()); }
+    for (const g of RISE) push(jumpPose(g, lean));
+    if (lean) { push(leanCrouch()); push(leanCrouch()); push(leanCrouch()); }
+    for (let i = 0; i < 6; i++) push(standPose());
+  }
+  return s;
+}
+const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missing"])[1];
+
+/* ── 1. the clean chain still grades both halves ─────────────────────────── */
+{
+  const rep = analyzeBurpee(buildClip(), CFG());
+  check("clean clip: composite graded", Number.isFinite(rep.score), rep.score);
+  check("clean clip: jump half scored", rep.subs["Jump (flight)"] > 60, rep.subs);
+  check("clean clip: push-up half scored", rep.subs["Push-up depth"] > 60, rep.subs);
+  check("clean clip: flight ≈330 ms", Math.abs(parseFloat(metric(rep, "Flight time")) - 330) < 60, metric(rep, "Flight time"));
+  check("clean clip: both reps compliant", rep.reps.length === 2 && rep.reps.every(r => r.compliant), rep.reps);
+  check("clean clip: no-grade withheld is null", rep.noGrade === null, rep.noGrade);
+}
+
+/* ── 2. occluded plank feet must not erase the jump (floor-line percentile) ─ */
+{
+  const rep = analyzeBurpee(buildClip({ occludePlankFeet: true }), CFG());
+  check("occluded plank feet: jump half still scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] > 60, rep.subs);
+  check("occluded plank feet: flight time still reported", /ms/.test(metric(rep, "Flight time")), metric(rep, "Flight time"));
+  check("occluded plank feet: composite graded", Number.isFinite(rep.score), rep.score);
+}
+
+/* ── 3. forward-lean takeoff / merged tilt run must still pair its jump ──── */
+{
+  const rep = analyzeBurpee(buildClip({ lean: true }), CFG());
+  check("lean takeoff: jump half scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] > 60, rep.subs);
+  check("lean takeoff: reps paired (cells carry →air)", rep.reps.every(r => /→air/.test(r.cells[1])), rep.reps.map(r => r.cells));
+  check("lean takeoff: chains complete", rep.reps.every(r => r.compliant), rep.reps.map(r => r.why));
+  check("lean takeoff: composite graded", Number.isFinite(rep.score), rep.score);
+  const gu = parseFloat(metric(rep, "Floor → air transition"));
+  check("lean takeoff: transition timed from foot leave, not tilt tail", Number.isFinite(gu) && gu >= 0 && gu <= 0.5, gu);
+}
+
+/* ── 4. a stray jump reports its measurement but not a chain grade ───────── */
+{
+  const rep = analyzeBurpee(buildClip({ withPlank: false }), CFG());
+  check("stray jumps: flight time reported, not n/a", /ms/.test(metric(rep, "Flight time")), metric(rep, "Flight time"));
+  check("stray jumps: jump height reported", /in/.test(metric(rep, "Jump height (flight-time)")), metric(rep, "Jump height (flight-time)"));
+  check("stray jumps: jump sub still scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] > 0, rep.subs);
+  check("stray jumps: push-up sub stays null", rep.subs["Push-up depth"] === null, rep.subs);
+  check("stray jumps: composite withheld (no full chain)", rep.score === null && rep.noGrade !== null, [rep.score, rep.noGrade]);
+  check("stray jumps: rows name the missing link", rep.reps.every(r => /no push-up/.test(r.why)), rep.reps.map(r => r.why));
+}
+
+if (failed) { console.log(`\n${failed} burpee check(s) FAILED`); process.exit(1); }
+console.log("\nburpee: all checks passed");

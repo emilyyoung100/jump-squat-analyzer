@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.11 · 2026-12-06";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.12 · 2026-12-07";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1003,7 +1003,11 @@ function qualityGate(samples, cfg, mode) {
   }
   if (mode === "burpee") {
     const loYg = samples.map(s => footLowY(s.pts));
-    const maxClear = Math.max(...loYg.map(y => (med(loYg) - y) / ppm));
+    const loG = [...loYg].sort((a, b) => a - b);
+    /* the SAME 80th-percentile floor line the analyzer scores against — a warning that
+       "the feet never left the floor" must not be judging against a different floor
+       than the one the report says it timed the jump from */
+    const maxClear = Math.max(...loYg.map(y => (loG[Math.floor(0.8 * (loG.length - 1))] - y) / ppm));
     const floorFrac = samples.map(s => {
       const sh = mid(s.pts[LM.L_SHO], s.pts[LM.R_SHO]), hp = mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]);
       return Math.atan2(Math.abs(sh.x - hp.x), Math.max(1e-6, hp.y - sh.y)) * 180 / Math.PI > 60;
@@ -1912,10 +1916,33 @@ function analyzeBurpee(samples, cfg) {
      (workbook Task 1: one shared implementation), so a jump filmed once and run
      through both tabs yields matching event times. */
   const loYs = samples.map(s => footLowY(s.pts));
-  const floorY = med(loYs);
+  /* The floor line is a HIGH percentile of the observed foot-lowest point, not the
+     median. An occluded plank foot falls back to the ankle — 10-15 cm ABOVE the real
+     floor — and a burpee clip carries a lot of plank frames, enough of them to drag a
+     median up off the floor. A floating floor line silently kills the jump half: the
+     airborne test measures the feet against it, so a 6 cm hop over a "floor" sitting
+     8 cm high never trips the airborne test, and the mode reports the push-up scored
+     and the jump n/a — while the push-up half, which never reads the floor line, keeps
+     scoring as if nothing was wrong. The 80th percentile survives it: a burpee clip
+     guarantees real floor contact in ≥20% of frames (standing between chains, plank
+     toes, landings), so the line stays on the floor even when many plank frames lost
+     their feet. (Regression-tested: tests/burpee.test.mjs.) */
+  const loSorted = [...loYs].sort((a, b) => a - b);
+  const floorY = loSorted[Math.floor(0.8 * (loSorted.length - 1))];
   const thrA = flightThrM(cfg.heightCm);
   const footUpB = loYs.map(y => (floorY - y) / ppm);
-  const air = footUpB.map(y => y > thrA);
+  /* Airborne = feet clear of the floor line AND the hip actually off the floor.
+     The second test exists because of the first one: a percentile floor line sits on
+     the REAL floor, so an occluded plank — footLowY fallen back to an ankle 10-15 cm
+     up — clears the line on its own and the plank itself would register as a giant
+     "flight" (one synthetic clip read 1954 ms at 184 in), truncating the floor run
+     before its push-up and reporting \"shallow push-up, slow transition\" for a
+     perfectly good rep. Feet are ambiguous when they are invisible; the hip is not:
+     a plank keeps its hip ~15-25 cm off the floor, a tuck landing or a forward-lean
+     takeoff never drops it below about half the athlete's height. (Regression-tested.) */
+  const hipUpB = samples.map(s => (floorY - mid(s.pts[LM.L_HIP], s.pts[LM.R_HIP]).y) / ppm);
+  const hipAirM = Math.max(0.35, 0.30 * cfg.heightCm / 100);
+  const air = footUpB.map((y, i) => y > thrA && hipUpB[i] > hipAirM);
   const airRuns = [];
   for (let i = 0; i < n; i++) {
     if (air[i]) { if (airRuns.length && i - airRuns.at(-1).b <= 2) airRuns.at(-1).b = i; else airRuns.push({ a: i, b: i }); }
@@ -1928,11 +1955,28 @@ function analyzeBurpee(samples, cfg) {
   if (!floors.length && !flights.length)
     throw "No burpee chain detected — the clip shows neither a floor (plank) position nor a feet-off-floor jump. Perform full burpees with the whole body in frame, camera at mid height from the side.";
 
-  /* ---- pairing: each floor phase claims the NEXT flight before the next floor phase ---- */
+  /* ---- pairing ----
+     A floor phase ENDS where the feet leave the floor, not where the tilt detector
+     stops calling the body horizontal. A burpee takes off pitched forward and lands in
+     a deep crouch, so the tilt can stay over the floor threshold right through the
+     flight; under the old rule ("the flight must start after the tilt run ends") those
+     clips found no chain for a jump plainly on the film, the jump fell into the stray
+     pile with no height attached, and the score read push-up-only. Foot contact is the
+     honest end of a floor phase — the last frame before the feet clear the airborne
+     line — and it is also the instant the floor→air transition clock should start. */
+  for (const f of floors) {
+    f.end = f.b;
+    for (let i = f.a; i <= f.b; i++) if (air[i]) { f.end = i - 1; break; }
+    f.end = Math.max(f.a, f.end);
+  }
   const usedFlight = new Set();
   const chains = floors.map(f => {
-    const fl = flights.find(x => x.a > f.b && !usedFlight.has(x) &&
-      !floors.some(g => g !== f && g.a > f.b && g.a <= x.a));
+    /* A flight may begin INSIDE the tail of this run — that is what an occluded plank
+       or a forward pitch looks like to the tilt detector. Claiming it here is honest as
+       long as no OTHER floor phase starts between this one and the flight: an unclaimed
+       run in between belongs to the flight and outranks it, the same way it always did. */
+    const fl = flights.find(x => x.a >= Math.min(f.end, f.b) && !usedFlight.has(x) &&
+      !floors.some(g => g !== f && g.a < x.a && g.a >= f.a));
     if (fl) usedFlight.add(fl);
     return { f, fl: fl || null };
   });
@@ -1948,14 +1992,18 @@ function analyzeBurpee(samples, cfg) {
      variation (as the Push-Up tab does), the ankle for standard — so a correct
      knee burpee is never flagged for a "broken" ankle line. */
   const rows = chains.map(({ f, fl }) => {
+    /* Floor-phase stats read the FOOT-CONTACT part of the run only: a tilt run merged
+       across a forward-lean takeoff also contains the flight and the landing crouch,
+       and averaging knee height or arm angle across those frames would misread the
+       position and the depth of a push-up that is really over. */
     let minElbow = 180, elbowAt = f.a;
-    for (let i = f.a; i <= f.b; i++) {
+    for (let i = f.a; i <= f.end; i++) {
       const p = at(i);
       const e = (ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI]) + ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])) / 2;
       if (e < minElbow) { minElbow = e; elbowAt = i; }
     }
     let kneeClear = NaN, knAng = NaN, cnt = 0;
-    for (let i = f.a; i <= f.b; i++) {
+    for (let i = f.a; i <= f.end; i++) {
       const p = at(i);
       kneeClear = ((kneeClear || 0) * cnt + (floorY - mid(p[LM.L_KNE], p[LM.R_KNE]).y) / ppm) / (cnt + 1);
       knAng = ((knAng || 0) * cnt + ang(p[LM.L_ANK], p[LM.L_KNE], p[LM.L_HIP])) / (cnt + 1);
@@ -1984,7 +2032,7 @@ function analyzeBurpee(samples, cfg) {
        snapshot has to show the frame the advice is about. The SCORE keeps reading the
        bottom frame (that is what the rule was calibrated on); only the picture moves. */
     let sagAt = elbowAt, sagWorst = dev;
-    for (let i = f.a; i <= f.b; i++) {
+    for (let i = f.a; i <= f.end; i++) {
       const q = at(i);
       const s2 = mid(q[LM.L_SHO], q[LM.R_SHO]), h2 = mid(q[LM.L_HIP], q[LM.R_HIP]);
       let d2;
@@ -2000,7 +2048,7 @@ function analyzeBurpee(samples, cfg) {
       }
       if (d2 > sagWorst) { sagWorst = d2; sagAt = i; }
     }
-    const getUp = fl ? (fl.t0 - samples[f.b].t) * kT : null;
+    const getUp = fl ? (fl.t0 - samples[f.end].t) * kT : null;   // clock starts as the feet leave, not at a tilt-run tail
     const tFlight = fl ? (fl.t1 - fl.t0) * kT : null;
     const h = flightHeightM(tFlight);
     const why = [];
@@ -2016,10 +2064,17 @@ function analyzeBurpee(samples, cfg) {
                      tFlight !== null ? `flight ${(tFlight * 1000).toFixed(0)} ms · ${showIn(h * 100)}` : "no flight"],
              compliant: !why.length, why: why.join(", ") };
   });
-  for (const x of strayFlights)
-    rows.push({ f: null, fl: x, t: samples[x.a].t, minElbow: null, sag: null, getUp: null, tFlight: null, h: null,
-      cells: ["no push-up", `flight ${((x.t1 - x.t0) * kT * 1000).toFixed(0)} ms`],
+  /* A jump with no plank in front of it is still a jump: the film shows it, the graph
+     draws its arc, and the score used to print "no flight detected" beside that arc —
+     one clip, two answers. Report what was measured; the chain rule still refuses the
+     rep and the completion tax still applies. */
+  for (const x of strayFlights) {
+    const tfS = (x.t1 - x.t0) * kT, hS = flightHeightM(tfS);
+    rows.push({ f: null, fl: x, t: samples[x.a].t, minElbow: null, sag: null, getUp: null,
+      tFlight: tfS, h: hS,
+      cells: ["no push-up", "→air —", `flight ${(tfS * 1000).toFixed(0)} ms · ${showIn(hS * 100)}`],
       compliant: false, why: "air with no push-up before it — not a full chain" });
+  }
   rows.sort((a, b) => a.t - b.t);
 
   /* ---- the graph's yardstick: the SAME ruler the score and the Jump tab use ----
@@ -2041,7 +2096,7 @@ function analyzeBurpee(samples, cfg) {
   for (const r of rows) {
     if (!r.fl) continue;
     let ai = r.fl.a, av = -Infinity;
-    for (let i = Math.max(0, (r.f ? r.f.b : r.fl.a - 6)); i <= Math.min(n - 1, r.fl.b + 2); i++)
+    for (let i = Math.max(0, (r.f ? Math.min(r.f.end, r.fl.a) : r.fl.a - 6)); i <= Math.min(n - 1, r.fl.b + 2); i++)
       if (Number.isFinite(hipHm[i]) && hipHm[i] > av) { av = hipHm[i]; ai = i; }
     const hipRise = Number.isFinite(av) ? Math.max(0, av - standL.line) : null;
     /* Time the flight from the run itself, not from the row's field: a flight with no
