@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.12" />
+<link rel="stylesheet" href="style.css?v=0.9.13" />
 </head>
 <body>
 <header>
@@ -148,6 +148,18 @@
         </select>
       </label>
       <span class="fpsinfo">How the push-up half of the burpee is performed. <b>On the knees</b> grades the floor phase on the <b>knee → hip → shoulder</b> line (the knee stays on the floor, so it is never flagged for a "broken" ankle line) and labels the report "knee variation" — the jump half is graded exactly the same either way.</span>
+    </div>
+    <div class="run-row hidden" id="burpeeTestRow">
+      <label class="fps">Burpee task
+        <select id="burpeeTask">
+          <option value="0" selected>Form grading (score quality)</option>
+          <option value="60">Rep test — 60 seconds</option>
+          <option value="90">Rep test — 90 seconds</option>
+          <option value="120">Rep test — 2 minutes</option>
+          <option value="-1">Rep test — all-out (whole clip)</option>
+        </select>
+      </label>
+      <span class="fpsinfo"><b>Form grading</b> is the default: a 0–100 quality composite per the chain rules. <b>Rep test</b> flips the headline to <b>how many burpees you completed</b> — the clock starts at your first rep, every chain with a push-up AND a jump that starts before the buzzer counts once (form flags stay listed as warnings but do not cancel a counted rep; a missing link is not a burpee and is not counted). The same length next week draws your reps-over-time trend in the session history.</span>
     </div>
     <div class="run-row hidden" id="squatProtocolRow">
       <label class="fps">Squat protocol
@@ -339,9 +351,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.12 · scoring rules rules-0.9.2 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.13 · scoring rules rules-0.9.2 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · burpee rep test with reps-over-time trend · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.12"></script>
+<script type="module" src="app.js?v=0.9.13"></script>
 </body>
 </html>

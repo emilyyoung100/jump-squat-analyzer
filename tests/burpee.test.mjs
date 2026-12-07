@@ -17,7 +17,9 @@
         must report its flight time and height (while still being refused as a chain).
 
    Same honest bridge as the other tests: the shipped functions are lifted out of
-   app.js by source text, so these exercise the real analyzer. */
+   app.js by source text, so these exercise the real analyzer. Scenario 5 pins the
+   REP TEST (cfg.testSec): count-not-grade headline, the clock window, missing links
+   never counting, and zero being a reported result rather than a withheld grade. */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -197,6 +199,37 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
   check("stray jumps: push-up sub stays null", rep.subs["Push-up depth"] === null, rep.subs);
   check("stray jumps: composite withheld (no full chain)", rep.score === null && rep.noGrade !== null, [rep.score, rep.noGrade]);
   check("stray jumps: rows name the missing link", rep.reps.every(r => /no push-up/.test(r.why)), rep.reps.map(r => r.why));
+}
+
+/* ── 5. rep-test mode: the headline is a COUNT, the window picks the count ── */
+{
+  const rep = analyzeBurpee(buildClip({ reps: 3 }), CFG({ testSec: 60 }));
+  check("rep test: headline = reps counted, not a 0-100 grade", rep.score === 3 && rep.test.count === 3, [rep.score, rep.test]);
+  check("rep test: mode labeled as a timed test", /Burpee test — max reps \(60 s\)/.test(rep.mode), rep.mode);
+  check("rep test: subs are pace / pacing / completion", rep.subs["Pace (reps/min)"] > 0 && rep.subs["Chain completion"] === 100, rep.subs);
+  check("rep test: metrics lead with the count", rep.metrics[0][0] === "Reps completed (scored)" && rep.metrics[0][1] === "3", rep.metrics[0]);
+  check("rep test: breakdown numbers the counted reps", rep.reps.every((r, i) => new RegExp(`rep ${i + 1} ·`).test(r.cells[0])), rep.reps.map(r => r.cells[0]));
+  check("rep test: still no history crash without a browser", rep.perspective.some(p => /Rep test/.test(p.txt)), rep.perspective.map(p => p.tier));
+}
+{
+  const rep = analyzeBurpee(buildClip({ reps: 3 }), CFG({ testSec: 3 }));   // the window cuts later reps off
+  check("rep test: clock window decides the count", rep.score === 1, [rep.score, rep.test]);
+  check("rep test: reps after the buzzer say so", rep.reps.filter(r => /after the clock/.test(r.cells[0])).length === 2, rep.reps.map(r => r.cells[0]));
+}
+{
+  const rep = analyzeBurpee(buildClip({ reps: 2 }), CFG({ testSec: -1 }));  // all-out
+  check("all-out test: counts every chain in the clip", rep.score === 2 && /all-out/.test(rep.mode), [rep.score, rep.mode]);
+  check("all-out test: duration measured first-burpee to last", rep.test.dur > 5 && rep.test.dur < 30, rep.test.dur);
+}
+{
+  const rep = analyzeBurpee(buildClip({ withPlank: false }), CFG({ testSec: 60 }));
+  check("rep test: a missing link never counts", rep.score === 0 && rep.test.count === 0, [rep.score, rep.test]);
+  check("rep test: zero is a RESULT, not a withheld grade", rep.noGrade === null && rep.test.attempted >= 1, [rep.noGrade, rep.test]);
+  check("rep test: uncounted rows name the missing link", rep.reps.every(r => /not counted — chain incomplete/.test(r.cells[0])), rep.reps.map(r => r.cells[0]));
+}
+{
+  const rep = analyzeBurpee(buildClip({ reps: 2, occludePlankFeet: true }), CFG({ testSec: 60 }));
+  check("rep test: occluded plank feet still count both reps", rep.score === 2, [rep.score, rep.reps.map(r => r.cells[0])]);
 }
 
 if (failed) { console.log(`\n${failed} burpee check(s) FAILED`); process.exit(1); }

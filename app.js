@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.12 · 2026-12-07";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.13 · 2026-12-07";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -78,6 +78,7 @@ document.querySelectorAll(".tab").forEach(btn => {
     else $("captureTitle").textContent = "Jump squat video";
     $("pushupVariantRow").classList.toggle("hidden", activeTab !== "pushup");
     $("burpeeVariantRow").classList.toggle("hidden", activeTab !== "burpee");
+    $("burpeeTestRow").classList.toggle("hidden", activeTab !== "burpee");
     $("squatProtocolRow").classList.toggle("hidden", activeTab !== "squat");
     /* A report, a skeleton overlay and a trim window belong to the MODE that made
        them. Carrying a push-up's overlay and numbers under the Jump Squat header
@@ -2257,6 +2258,95 @@ function analyzeBurpee(samples, cfg) {
   if (missing) add("warn", "Chain completion", `${missing} of ${rows.length} chains skipped a link — each is listed in the breakdown with what is missing. A burpee with the jump removed is a different exercise; the score should not pretend otherwise.`, cueT.miss);
   add("info", "Programming", `Burpee sets: 5×10 with 60 s rest for work capacity, 10×3 max-speed with 45 s rest for power — the transition time is the metric to watch across sessions (history saves it).`, null);
   if (variant === "knee") add("info", "Progression", `Knee burpees are the right regression while the push-up line drifts — progress by doing the first rep of each set with toes back, then finish on knees, and grow the toes-back count weekly. The transition and jump are already trained at full value here.`, null);
+  /* ---- REP TEST — "how many can you go" mode (cfg.testSec) ────────────────
+     The same chain machinery, a different headline: the answer to a rep test is
+     a COUNT, not a 0-100 quality grade, and history compares counts week over
+     week. The honest counting rules, printed where the athlete can read them:
+       · the clock starts at the FIRST burpee in the clip, not at video start —
+         nobody hits record and drop to the floor on the same frame;
+       · a rep counts if it is a COMPLETE chain (floor phase + flight — the two
+         links that make a burpee a burpee) and it STARTS inside the window —
+         you finish the rep you started when the buzzer sounds;
+       · a form flag (shallow push-up, sagging plank, slow transition) makes a
+         counted rep FLAGGED, never uncounted — this test measures work capacity,
+         the form panel next door measures quality. A missing link is the one
+         disqualifier, and the row says which link was missing.
+     Score = reps counted (0 is a true result here, not a withheld grade —
+     "you completed none in 60 s" is a measurement, unlike a jump whose height
+     could not be measured at all). */
+  const testSec = Number(cfg.testSec) || 0;
+  if (testSec) {
+    const startT = rows.map(r => samples[(r.f ? r.f.a : r.fl.a)].t);
+    const endT = rows.map(r => (r.fl ? r.fl.t1 : samples[Math.min(n - 1, r.f.b)].t));
+    const t0T = startT.length ? startT[0] : 0;
+    const clipEnd = endT.length ? endT[endT.length - 1] : t0T;
+    const capS = testSec > 0 ? testSec : Math.max(0.1, (clipEnd - t0T) * kT);
+    const capLabel = testSec === 60 ? "60 s" : testSec === 90 ? "90 s" : testSec === 120 ? "2 min" : `${testSec > 0 ? testSec + " s" : "all-out"}`;
+    const counted = [];
+    let lastStart = null;
+    rows.forEach((r, i) => {
+      const inWindow = (startT[i] - t0T) * kT <= capS + 1e-9;
+      const full = !!(r.f && r.fl);
+      r.counted = full && inWindow;
+      const split = r.counted && lastStart !== null ? (startT[i] - lastStart) * kT : null;
+      if (r.counted) { lastStart = startT[i]; counted.push({ r, split }); }
+      r.cells.unshift(r.counted
+        ? `rep ${counted.length} · ${split !== null ? split.toFixed(1) + " s" : "start"}`
+        : full ? "after the clock" : "not counted — chain incomplete");
+    });
+    const dur = Math.max(1e-6, testSec > 0 ? capS : (clipEnd - t0T) * kT);
+    const pace = counted.length / dur * 60;
+    const splits = counted.map(c => c.split).filter(Number.isFinite);
+    const third = Math.max(1, Math.floor(splits.length / 3));
+    const earlyMed = splits.length >= 2 ? med(splits.slice(0, third)) : null;
+    const lateMed = splits.length >= 2 ? med(splits.slice(-third)) : null;
+    const fatigue = earlyMed && lateMed && earlyMed > 0 ? (lateMed / earlyMed - 1) * 100 : null;
+    const attemptedInWindow = rows.filter((r, i) => (startT[i] - t0T) * kT <= capS + 1e-9).length;
+    rep.test = { capLabel, dur, count: counted.length, attempted: attemptedInWindow, pace };
+    rep.mode = `Burpee test — max reps (${capLabel})`;
+    rep.score = counted.length;                       // the headline IS the count
+    rep.noGrade = null;
+    rep.subs = {
+      "Pace (reps/min)": Math.round(ramp(pace, [[5, 30], [9, 60], [13, 84], [17, 100]])),
+      "Even pacing": fatigue === null ? null : Math.round(ramp(fatigue, [[0, 100], [8, 88], [20, 68], [40, 38]])),
+      "Chain completion": Math.round(counted.length / Math.max(1, attemptedInWindow) * 100)
+    };
+    rep.subNotes = {
+      ...(fatigue === null ? { "Even pacing": "too few counted reps to compare early pace with late pace" } : {}),
+      "Pace (reps/min)": "counted reps ÷ work time; the bar is a reference ramp, the NUMBER beside the headline is the result that trends"
+    };
+    rep.metrics.unshift(
+      ["Reps completed (scored)", String(counted.length),
+        `${capLabel === "all-out" ? "whole clip" : capLabel + " window"}, clock started at your first burpee · ${counted.length} of ${attemptedInWindow} chains in the window were complete`],
+      ["Pace", `${pace.toFixed(1)} reps/min`, `${dur.toFixed(0)} s of work timed`],
+      splits.length
+        ? ["Rep splits (fastest / slowest)", `${Math.min(...splits).toFixed(1)} s / ${Math.max(...splits).toFixed(1)} s`,
+          fatigue === null ? "" : `last third ${fatigue >= 0 ? `${fatigue.toFixed(0)}% slower` : `${Math.abs(fatigue).toFixed(0)}% faster`} than the first third — ${fatigue > 20 ? "that is the fatigue curve this test exists to catch" : "pacing held up well"}`]
+        : ["Rep splits", counted.length > 1 ? "—" : "one rep — no split to time", ""],
+      ["Test clock", `${dur.toFixed(1)} s`, testSec > 0 ? `timed test: reps started before the ${capLabel} mark count, even if the jump lands after it` : "all-out: timed from first burpee to the last one the clip contains"]
+    );
+    rep.perspective.unshift({ tier: "info", txt: `Rep test (${capLabel}): headline number = COMPLETED burpees — each one needs the floor phase AND a feet-off-floor jump, started before the clock ends. Form flags stay as warnings on the breakdown rows; they do not cancel a counted rep. A rep missing a link does not count, and its row says which link was missing. Re-run this SAME length later and the history panel trends your rep count — that is the measure of getting fitter, not a quality grade.` });
+    /* Over time — the point of the whole feature. loadSessions only exists in the
+       shipped app (the lifted-function tests run analyzeBurpee with no browser), so
+       the trend line degrades to nothing instead of crashing headless. */
+    if (typeof loadSessions === "function") {
+      try {
+        const prior = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score));
+        if (prior.length) {
+          const seq = [...prior.map(x => x.score), counted.length].slice(-8);
+          const best = Math.max(...seq);
+          const last = prior[prior.length - 1];
+          rep.perspective.push({ tier: counted.length >= (last.score ?? -1) ? "good" : "warn",
+            txt: `Over time: ${seq.length} completed "${capLabel}" test${seq.length > 1 ? "s" : ""} on this device — ${seq.join(" → ")} reps. Best ${best}, previous ${last.score}, this one ${counted.length}${counted.length > best ? " — a new personal best" : counted.length === best ? " — matched your best" : ` (${best - counted.length} short of your best)`}.${prior.some(x => x.prov?.rules !== RULES_VERSION || x.prov?.app !== APP_VERSION) ? " Some earlier rows used a different app or rules version — the app flags those rows in the history list; treat cross-version deltas as indicative." : ""}` });
+        }
+      } catch { /* history is optional, the test result is not */ }
+    }
+    add(counted.length === 0 ? "bad" : counted.length >= 10 ? "good" : "info", "Rep test",
+      counted.length === 0
+        ? `Zero complete chains inside the ${capLabel} window — ${rows.length ? "the clip has burpee-shaped movement in it, but every row in the breakdown says which link (push-up or jump) was missing, so the fix is visible" : "no burpee movement detected at all"}. Nothing to pace; that is what the test measured.`
+        : `${counted.length} burpees in ${dur.toFixed(0)} s (${pace.toFixed(1)} / min)${fatigue !== null ? `, last third ${fatigue >= 0 ? `${fatigue.toFixed(0)}% slower` : `${Math.abs(fatigue).toFixed(0)}% faster`} than the first` : ""}.${counted.length >= 10 ? " Strong work capacity — to keep progressing, re-test at the SAME length and chase the count, or drop to 60 s and chase the pace." : " To progress, re-test the same length in a week and beat this number — the history below tracks it."}`, null);
+    add("info", "Testing honestly", `One camera view and one clip cannot see everything: reps where the plank lost its feet to the camera angle still counted if BOTH links were detected, and rows say "not counted — chain incomplete" when a link went unseen. If a rep you KNOW you completed is marked not counted, it was a detection miss, not a judgement — check the row's video seek before believing the count low.`, null);
+  }
   rep.feedback = F;
   return rep;
 }
@@ -3047,7 +3137,7 @@ function saveSession(rep) {
       ? `${(samplesInfo.trackMs / 1000).toFixed(1)} s track${rep.procMs != null ? ` / ${(rep.procMs / 1000).toFixed(1)} s total` : ""}`
       : "",
     key: rep.metrics
-      .filter(([k]) => /^(Jump height \(scored\)|Height A|Height B|Position|Reps detected|Elbow angle @ bottom|Hip line deviation|Knee angle @ bottom|Descent time)/.test(k))
+      .filter(([k]) => /^(Jump height \(scored\)|Height A|Height B|Position|Reps detected|Elbow angle @ bottom|Hip line deviation|Knee angle @ bottom|Descent time|Reps completed \(scored\)|Pace$|Pace \(reps\/min\))/.test(k))
       .slice(0, 4).map(([k, v]) => `${k}: ${v}`),
     prov: currentProv(rep)
   };
@@ -4121,8 +4211,14 @@ function renderReport(rep) {
     }
   } else {
     $("scoreBig").textContent = rep.score;
-    $("gradeLabel").textContent = `${rep.mode} · ${gradeFor(rep.score)}`;
-    $("scoreSummary").textContent = `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
+    /* Rep-test headline is a COUNT of burpees, not a 0-100 grade — showing it
+       inside the grade machinery (gradeFor) would read 14 reps as an "F". */
+    $("gradeLabel").textContent = rep.test
+      ? `${rep.mode} · ${rep.test.count} of ${rep.test.attempted} chains counted · ${rep.test.pace.toFixed(1)} reps/min`
+      : `${rep.mode} · ${gradeFor(rep.score)}`;
+    $("scoreSummary").textContent = rep.test
+      ? `Big number = completed burpees (push-up AND jump detected) that started inside the ${rep.test.capLabel} window — the clock starts at your first rep, not at video start. Form flags stay on the breakdown rows as warnings; only a MISSING LINK (no push-up or no jump) takes a rep out of the count. Re-test this same length to build the reps-over-time trend in the history panel below.`
+      : `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
   }
 
   /* A sub-score can be null — "not measured" is a result, and it is shown as one rather
@@ -5138,6 +5234,7 @@ $("analyzeBtn").onclick = async () => {
       sport: $("sport").value,
       view: $("view").value,
       variant: (activeTab === "burpee" ? $("burpeeVariant").value : $("pushupVariant").value) || "auto",   // push-up position filter (Push-Up and Burpee tabs)
+      testSec: activeTab === "burpee" ? (Number($("burpeeTask").value) || 0) : 0,   // burpee rep test: 0 = form grading, >0 = timed test, -1 = all-out whole clip
       squatProtocol: $("squatProtocol").value || "normal",   // squat protocol filter
       timeScale: 1 / (+($("clipSpeed").value) || 1),   // real seconds per file second
       manual: reviewMarks.takeoffT != null && reviewMarks.landT != null
