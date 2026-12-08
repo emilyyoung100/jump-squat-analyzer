@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.15 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.16 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -79,6 +79,7 @@ document.querySelectorAll(".tab").forEach(btn => {
     $("pushupVariantRow").classList.toggle("hidden", activeTab !== "pushup");
     $("burpeeVariantRow").classList.toggle("hidden", activeTab !== "burpee");
     $("burpeeTestRow").classList.toggle("hidden", activeTab !== "burpee");
+    $("burpeeRepsRow").classList.toggle("hidden", activeTab !== "burpee");
     $("squatProtocolRow").classList.toggle("hidden", activeTab !== "squat");
     /* A report, a skeleton overlay and a trim window belong to the MODE that made
        them. Carrying a push-up's overlay and numbers under the Jump Squat header
@@ -2136,12 +2137,37 @@ function analyzeBurpee(samples, cfg) {
        · The ramps are steeper everywhere (see the table in burpee.test.mjs): a 100°
          push-up scores 66, not 82; a 1.2 s floor→air scores 74, not 92; a 6 in jump
          scores 38, not 58. A-territory now needs genuinely good burpees. */
+  /* ---- Athlete REP COUNTER (cfg.repsDeclared) ----
+     The coach/athlete says how many burpees were actually performed, and Chain
+     Completion is graded against THAT count instead of the detector's attempt list.
+     Why it exists: one clean burpee filmed with a hop or a stray jump behind it used
+     to produce rows=[clean, stray] → completion 50% → the .35-weight component sank a
+     genuinely good single rep. The athlete's declaration fixes the denominator; the
+     guardrails keep it honest:
+       · you still have to COMPLETE what you declare — completion counts the FIRST
+         `declared` rows in order, so declaring 1 while your one rep skipped the jump
+         scores 0, not 100;
+       · declare MORE than the camera can see and the grade uses only the rows the
+         video supports (the camera is not obligated to produce reps it never saw);
+       · extra detections beyond the declaration stay listed as evidence but do not
+         count against the grade;
+       · the declaration is stored in the session provenance, so the history panel
+         flags any comparison between sessions with different declared counts. */
+  const declared = Number.isFinite(cfg.repsDeclared) && cfg.repsDeclared > 0 ? Math.floor(cfg.repsDeclared) : null;
+  const compDen = declared === null ? rows.length : Math.max(1, Math.min(declared, rows.length));
+  const compNum = declared === null ? done : rows.slice(0, compDen).filter(r => r.compliant).length;
+  const declaredNote = declared === null ? "" :
+    declared > rows.length
+      ? `You said ${declared} burpees; the camera could only see ${rows.length} — completion was graded on the ${rows.length} it could see, and the missing ${declared - rows.length} are claimed, not measured.`
+      : declared < rows.length
+      ? `You said ${declared} burpee${declared === 1 ? "" : "s"} — completion was graded on your first ${declared} row${declared === 1 ? "" : "s"}; the ${rows.length - declared} extra detection${rows.length - declared === 1 ? "" : "s"} stay listed as evidence but did NOT count against the grade (press ▶ if you disagree with any row).`
+      : `Completion graded against your declared count of ${declared} — one declared rep, one graded rep.`;
   const parts = [
     ["Push-up depth", elbowMed === null ? null : Math.round(ramp(elbowMed, [[70, 100], [85, 94], [95, 78], [105, 52], [120, 28]])), .20],
     ["Jump (flight)", hMed === null ? null : Math.round(ramp(hMed * 100, [[2, 12], [6, 38], [12, 74], [18, 92], [24, 100]])), .20],
     ["Floor→air speed", getUpMed === null ? null : Math.round(ramp(getUpMed, [[0.3, 100], [0.8, 90], [1.2, 74], [1.8, 48], [2.6, 22]])), .15],
     ["Plank line", sagMed === null ? null : Math.round(ramp(sagMed, [[0.03, 100], [0.05, 82], [0.08, 55], [0.12, 28], [0.16, 10]])), .10],
-    ["Chain completion", Math.round(done / rows.length * 100), .35]
+    ["Chain completion", Math.round(compNum / compDen * 100), .35]
   ];
   const subs = {};
   /* A component with NOTHING measured stays null — shown as n/a with its reason —
@@ -2194,7 +2220,7 @@ function analyzeBurpee(samples, cfg) {
     score, subs,
     metrics: [
       ...trimMetrics(),
-      ["Chains attempted", String(rows.length), `${done} complete (${compliant.length ? `${compliant.filter(r => r.fl).length} with both halves clean` : "none fully clean"}) — see breakdown`],
+      ["Chains attempted", String(rows.length), `${done} complete (${compliant.length ? `${compliant.filter(r => r.fl).length} with both halves clean` : "none fully clean"}) — see breakdown${declared !== null ? ` · ${declaredNote}` : ""}`],
       ["Push-up position", variant === "knee" ? "Knee variation" : "Standard (toes)", cfg.variant === "auto" || !cfg.variant ? "auto-detected" : "user filter"],
       ["Push-up depth (elbow @ bottom)", elbowMed !== null ? `${elbowMed.toFixed(0)}°` : "n/a", elbowMed !== null && elbowMed <= 100 ? "chest down ✓" : "shallow"],
       ["Floor → air transition", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 1.2 ? "explosive ✓" : getUpMed !== null && getUpMed <= 2 ? "acceptable" : "grinding"],
@@ -2226,6 +2252,7 @@ function analyzeBurpee(samples, cfg) {
     hipRise: feat ? feat.hipRise : null, hFromFlight: feat ? feat.hFromFlight : null };
   rep.ev = feat ? { takeoffT: feat.t0, landT: feat.landT, apexT: feat.apexT } : {};
   rep.thrCm = thrA * 100;   // the clearance line this mode timed flights against — stamped into the session record
+  rep.declared = declared;   // the athlete rep counter, as text — travels in the session record so a declared grade is never compared silently to a detected one
   rep.noGrade = null;   // rules-0.9.3: incomplete chains are GRADED (low), not withheld — see the completion feedback below
   rep.noChain = noChain;   // kept as a flag so the report can still say it plainly
   rep.subNotes = subNotes;
@@ -3106,7 +3133,7 @@ let videoName = null;   // file name of the loaded clip — identifies repeat ru
    tick "Re-track pose". */
 let poseCache = null;   // { key, samples, info }
 const loadSessions = () => { try { return JSON.parse(localStorage.getItem(SESSIONS_KEY)) || []; } catch { return []; } };
-const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", rules: "scoring rules", device: "device & browser", app: "app version", thr: "measurement thresholds" };
+const PROV_LABEL = { view: "camera view", viewDet: "auto-detected view", variant: "position filter", level: "athlete level", sport: "sport focus", heightCm: "calibration height", bwLb: "bodyweight", repsDeclared: "declared rep count", fpsSrc: "source fps", fpsEff: "sampling fps", model: "pose model", rules: "scoring rules", device: "device & browser", app: "app version", thr: "measurement thresholds" };
 function provDiffs(a, b) {
   return Object.keys(PROV_LABEL)
     .filter(k => (a?.[k] ?? null) !== (b?.[k] ?? null))
@@ -3124,7 +3151,7 @@ function currentProv(rep = lastReport) {
     view: lastCfg?.view ?? null, variant: lastCfg?.variant ?? null, level: lastCfg?.level ?? null,
     viewDet: lastCfg?.viewDetected ?? null,
     sport: lastCfg?.sport ?? null, heightCm: lastCfg ? Math.round(lastCfg.heightCm) : null,
-    bwLb: lastCfg ? Math.round(kgToLb(lastCfg.bodyweightKg)) : null,
+    bwLb: lastCfg ? Math.round(kgToLb(lastCfg.bodyweightKg)) : null, repsDeclared: lastCfg?.repsDeclared ?? null,   // a declared-count grade and a detected-count grade are different rulers — never compare them silently
     fpsSrc: samplesInfo?.source ?? null, fpsEff: samplesInfo?.effective ?? null,
     thr: `A/B band 0.45–2.2 · flight window 0.10–1.20 s${rep?.thrCm ? ` · clearance line ${(+rep.thrCm).toFixed(1)} cm` : ""}`
   };
@@ -5254,6 +5281,7 @@ $("analyzeBtn").onclick = async () => {
       view: $("view").value,
       variant: (activeTab === "burpee" ? $("burpeeVariant").value : $("pushupVariant").value) || "auto",   // push-up position filter (Push-Up and Burpee tabs)
       testSec: activeTab === "burpee" ? (Number($("burpeeTask").value) || 0) : 0,   // burpee rep test: 0 = form grading, >0 = timed test, -1 = all-out whole clip
+      repsDeclared: activeTab === "burpee" ? (parseInt($("burpeeReps").value, 10) || null) : null,   // athlete rep counter: chain completion graded against the declared count
       squatProtocol: $("squatProtocol").value || "normal",   // squat protocol filter
       timeScale: 1 / (+($("clipSpeed").value) || 1),   // real seconds per file second
       manual: reviewMarks.takeoffT != null && reviewMarks.landT != null

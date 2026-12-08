@@ -251,5 +251,24 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
   check("rep test: occluded plank feet still count both reps", rep.score === 2, [rep.score, rep.reps.map(r => r.cells[0])]);
 }
 
+/* ── 6. ATHLETE REP COUNTER: "I did 1 burpee" must not be docked by a stray ── */
+{
+  const clip1 = buildClip({ reps: 1 });
+  for (const g of RISE) clip1.push({ t: clip1.length * 0.1, pts: jumpPose(g, false) });
+  for (let i = 0; i < 6; i++) clip1.push({ t: clip1.length * 0.1, pts: standPose() });
+  const auto = analyzeBurpee(clip1, CFG());                       // no declaration: the stray halves completion
+  const dec1 = analyzeBurpee(clip1, CFG({ repsDeclared: 1 }));    // declared: graded against the athlete's count
+  check("counter off: a stray after one clean rep halves completion", auto.subs["Chain completion"] === 50, auto.subs);
+  check("counter on: one declared clean rep scores completion 100", dec1.subs["Chain completion"] === 100, dec1.subs);
+  check("counter on: the grade is higher than the docked one", dec1.score > auto.score, [dec1.score, auto.score]);
+  check("counter on: the stray row stays LISTED as evidence", dec1.reps.length === auto.reps.length, [dec1.reps.length, auto.reps.length]);
+  check("counter on: the report says what it did", dec1.metrics.some(m => /You said 1 burpee/.test(m[2])), JSON.stringify(dec1.metrics[0]));
+  const decBad = analyzeBurpee(buildClip({ reps: 2, withPlank: false }), CFG({ repsDeclared: 1 }));
+  check("counter cannot gift a grade: declared 1, that rep incomplete → 0%", decBad.subs["Chain completion"] === 0, decBad.subs);
+  const dec5 = analyzeBurpee(buildClip({ reps: 2 }), CFG({ repsDeclared: 5 }));
+  check("counter honesty: declare 5, camera saw 2 → graded on 2, said out loud",
+    dec5.subs["Chain completion"] === 100 && dec5.metrics.some(m => /could only see 2/.test(m[2])), JSON.stringify(dec5.metrics[0]));
+}
+
 if (failed) { console.log(`\n${failed} burpee check(s) FAILED`); process.exit(1); }
 console.log("\nburpee: all checks passed");

@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.15" />
+<link rel="stylesheet" href="style.css?v=0.9.16" />
 </head>
 <body>
 <header>
@@ -160,6 +160,12 @@
         </select>
       </label>
       <span class="fpsinfo"><b>Form grading</b> is the default: a 0–100 quality composite per the chain rules. <b>Rep test</b> flips the headline to <b>how many burpees you completed</b> — the clock starts at your first rep, every chain with a push-up AND a jump that starts before the buzzer counts once (form flags stay listed as warnings but do not cancel a counted rep; a missing link is not a burpee and is not counted). The same length next week draws your reps-over-time trend in the session history.</span>
+    </div>
+    <div class="run-row hidden" id="burpeeRepsRow">
+      <label class="fps">Reps you did
+        <input id="burpeeReps" type="number" min="1" max="99" step="1" placeholder="Auto" style="width:70px" />
+      </label>
+      <span class="fpsinfo">Optional <b>rep counter</b> for form grading: type how many burpees you ACTUALLY did, and Chain Completion (the heaviest part of the grade) is graded against <b>your</b> count instead of the detector's attempt list — do one clean burpee and stray detections behind it no longer mark the grade off. The guardrails stay honest: you still have to <i>complete</i> what you declare (declared 1 and the jump was missing = 0%, not 100%), extra detections are listed as evidence but don't count against you, and declaring more than the camera can see grades only what was visible. Your declared number is stored with the session, so history knows when two sessions used different declarations. Rep-test mode ignores this box — test counts stay mechanical.</span>
     </div>
     <div class="run-row hidden" id="squatProtocolRow">
       <label class="fps">Squat protocol
@@ -351,9 +357,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.15 · scoring rules rules-0.9.3 (stricter ramps; incomplete chains graded low, never withheld) · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence, athlete-plain-language (Measured→Means→Do this) · local session history + CSV record · burpee rep test with reps-over-time trend · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.16 · scoring rules rules-0.9.3 (stricter ramps; incomplete chains graded low, never withheld) · athlete rep counter for chain completion · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence, athlete-plain-language (Measured→Means→Do this) · local session history + CSV record · burpee rep test with reps-over-time trend · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.15"></script>
+<script type="module" src="app.js?v=0.9.16"></script>
 </body>
 </html>
