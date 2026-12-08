@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.13 · 2026-12-07";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.14 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -2124,17 +2124,24 @@ function analyzeBurpee(samples, cfg) {
     rows.filter(r => r.variant === "knee").length * 2 > rows.filter(r => r.variant).length ? "knee" : "standard";
   const variant = cfg.variant && cfg.variant !== "auto" ? cfg.variant : measured;
 
-  /* ---- scoring: both halves of the chain matter, and so does completing it ----
+  /* ---- scoring: both halves of the chain matter, and COMPLETING it matters most ----
      A component with NOTHING measured (e.g. jump-only clip: no floor phase to read
      depth or line from) is left OUT of the average with its weight redistributed —
      it must not score as if measured badly, and it must not earn free points either.
-     Chain completion still sees those reps as incomplete, which is the honest tax. */
+     Two deliberate choices, tightened at the coach's request (rules-0.9.3):
+       · Chain completion carries the LARGEST weight (.35, up from a .10 tax). Half-rep
+         burpees used to ride good halves to a B; an incomplete day now drags the
+         composite into D/F territory on its own — the number a 4-attempt 0-complete
+         clip gets is close to what the film deserves.
+       · The ramps are steeper everywhere (see the table in burpee.test.mjs): a 100°
+         push-up scores 66, not 82; a 1.2 s floor→air scores 74, not 92; a 6 in jump
+         scores 38, not 58. A-territory now needs genuinely good burpees. */
   const parts = [
-    ["Push-up depth", elbowMed === null ? null : Math.round(ramp(elbowMed, [[70, 100], [92, 96], [100, 82], [112, 52], [135, 26]])), .25],
-    ["Jump (flight)", hMed === null ? null : Math.round(ramp(hMed * 100, [[2, 25], [6, 58], [12, 84], [20, 100]])), .25],
-    ["Floor→air speed", getUpMed === null ? null : Math.round(ramp(getUpMed, [[0.3, 100], [1.2, 92], [2.0, 66], [3.0, 40]])), .25],
-    ["Plank line", sagMed === null ? null : Math.round(ramp(sagMed, [[0.03, 100], [0.06, 80], [0.10, 50], [0.16, 25]])), .15],
-    ["Chain completion", Math.round(done / rows.length * 100), .10]
+    ["Push-up depth", elbowMed === null ? null : Math.round(ramp(elbowMed, [[70, 100], [85, 94], [95, 78], [105, 52], [120, 28]])), .20],
+    ["Jump (flight)", hMed === null ? null : Math.round(ramp(hMed * 100, [[2, 12], [6, 38], [12, 74], [18, 92], [24, 100]])), .20],
+    ["Floor→air speed", getUpMed === null ? null : Math.round(ramp(getUpMed, [[0.3, 100], [0.8, 90], [1.2, 74], [1.8, 48], [2.6, 22]])), .15],
+    ["Plank line", sagMed === null ? null : Math.round(ramp(sagMed, [[0.03, 100], [0.05, 82], [0.08, 55], [0.12, 28], [0.16, 10]])), .10],
+    ["Chain completion", Math.round(done / rows.length * 100), .35]
   ];
   const subs = {};
   /* A component with NOTHING measured stays null — shown as n/a with its reason —
@@ -2150,11 +2157,13 @@ function analyzeBurpee(samples, cfg) {
   for (const [k, v] of parts) { subs[k] = v; if (v === null) subNotes[k] = whyMissing[k] || "not measurable in this clip"; }
   const wSum = parts.reduce((t, [, v, w]) => t + (v === null ? 0 : w), 0) || 1;
   const score = Math.round(parts.reduce((t, [, v, w]) => t + (v === null ? 0 : v * w), 0) / wSum);
-  /* Checklist §2: an incomplete chain cannot earn a misleading overall grade. Chain
-     completion was only a 10% tax — good halves still carried zero complete chains to
-     a ~85 composite, a B for a burpee that was never completed. When nothing completed,
-     the composite is withheld outright (same contract as jump mode's null score): the
-     halves below stay visible, labeled as halves. */
+  /* The composite is NEVER withheld for incompleteness (coach's call, rules-0.9.3):
+     a clip with even one attempted chain gets a grade, and the grade is low when the
+     chains are incomplete — completion at .35 weight does that honestly. Withholding
+     stays reserved for the case where NOTHING can be measured (no floor phase and no
+     flight → the analyzer throws before scoring). The old behavior — "0 of 4 complete,
+     no grade" — read to an athlete as "the app failed," when the honest message is
+     "you did four incomplete burpees; here is what that is worth." */
   const noChain = done === 0;
 
   /* Each cue is pinned to the frame it is actually ABOUT, not to one shared
@@ -2182,7 +2191,7 @@ function analyzeBurpee(samples, cfg) {
   };
   const rep = {
     mode: variant === "knee" ? "Burpee — knee variation (push-up + jump chain)" : "Burpee — push-up + jump chain",
-    score: noChain ? null : score, subs,
+    score, subs,
     metrics: [
       ...trimMetrics(),
       ["Chains attempted", String(rows.length), `${done} complete (${compliant.length ? `${compliant.filter(r => r.fl).length} with both halves clean` : "none fully clean"}) — see breakdown`],
@@ -2217,9 +2226,8 @@ function analyzeBurpee(samples, cfg) {
     hipRise: feat ? feat.hipRise : null, hFromFlight: feat ? feat.hFromFlight : null };
   rep.ev = feat ? { takeoffT: feat.t0, landT: feat.landT, apexT: feat.apexT } : {};
   rep.thrCm = thrA * 100;   // the clearance line this mode timed flights against — stamped into the session record
-  rep.noGrade = noChain
-    ? `${rows.length} chain${rows.length === 1 ? "" : "s"} attempted, none completed all five rules — an incomplete chain earns no overall grade`
-    : null;
+  rep.noGrade = null;   // rules-0.9.3: incomplete chains are GRADED (low), not withheld — see the completion feedback below
+  rep.noChain = noChain;   // kept as a flag so the report can still say it plainly
   rep.subNotes = subNotes;
   rep.perspective = [
     { tier: "info", txt: `Burpee chain: floor phase → push-up → feet recovered → jump. ${rows.length} chain${rows.length === 1 ? "" : "s"} found, ${done} met all five rules (push-up to ~90°, transition under ~2 s, real flight, ${variant === "knee" ? "knee→hip→shoulder line" : "plank line"}, no missing link). This is the one mode that REQUIRES a mixed clip — it grades the transitions, so do not cut between exercises here.` },
@@ -2256,6 +2264,7 @@ function analyzeBurpee(samples, cfg) {
     : `Hips sag ${showIn(sagMed * 100)} below the shoulder→ankle line — the core quits mid-chain. Brace before the drop, squeeze glutes at the bottom.`, cueT.sag);
   const missing = rows.filter(r => !r.compliant && /no jump|air with no/.test(r.why)).length;
   if (missing) add("warn", "Chain completion", `${missing} of ${rows.length} chains skipped a link — each is listed in the breakdown with what is missing. A burpee with the jump removed is a different exercise; the score should not pretend otherwise.`, cueT.miss);
+  if (noChain) add("bad", "Chain completion", `None of the ${rows.length} attempted chain${rows.length === 1 ? " was" : "s were"} complete, so Chain Completion scored 0/100 — that component is 35% of this grade, and the composite you see IS the value of an incomplete burpee day, not a measurement failure. Fix the named missing link (push-up or jump) on the breakdown rows and the number moves by itself.`, cueT.miss);
   add("info", "Programming", `Burpee sets: 5×10 with 60 s rest for work capacity, 10×3 max-speed with 45 s rest for power — the transition time is the metric to watch across sessions (history saves it).`, null);
   if (variant === "knee") add("info", "Progression", `Knee burpees are the right regression while the push-up line drifts — progress by doing the first rep of each set with toes back, then finish on knees, and grow the toes-back count weekly. The transition and jump are already trained at full value here.`, null);
   /* ---- REP TEST — "how many can you go" mode (cfg.testSec) ────────────────
@@ -2994,7 +3003,7 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.9.2";
+const RULES_VERSION = "rules-0.9.3";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,

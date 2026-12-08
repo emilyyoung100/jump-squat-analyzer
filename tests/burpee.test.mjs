@@ -197,8 +197,23 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
   check("stray jumps: jump height reported", /in/.test(metric(rep, "Jump height (flight-time)")), metric(rep, "Jump height (flight-time)"));
   check("stray jumps: jump sub still scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] > 0, rep.subs);
   check("stray jumps: push-up sub stays null", rep.subs["Push-up depth"] === null, rep.subs);
-  check("stray jumps: composite withheld (no full chain)", rep.score === null && rep.noGrade !== null, [rep.score, rep.noGrade]);
+  check("stray jumps: GRADED LOW, never withheld (rules-0.9.3)",
+    Number.isFinite(rep.score) && rep.score <= 30 && rep.noGrade === null && rep.subs["Chain completion"] === 0,
+    [rep.score, rep.noGrade, rep.subs]);
   check("stray jumps: rows name the missing link", rep.reps.every(r => /no push-up/.test(r.why)), rep.reps.map(r => r.why));
+  check("stray jumps: feedback says the low grade is the measurement", rep.feedback.some(f => /incomplete burpee day/.test(f.tip)), rep.feedback.map(f => f.area));
+}
+
+/* ── 5. rules-0.9.3 calibration: a good-but-not-elite clip must not reach the ─┐
+   old inflated ~90s; the ramps are the coach-facing promise — A territory now     │
+   needs genuinely good burpees, and completion (0/100 here would sink anything)   │
+   is the heaviest component.                                                      ┘ */
+{
+  const rep = analyzeBurpee(buildClip(), CFG());
+  // synthetic clip: elbow 82, flight ~4.6 in, transition ~0.65 s, sag ~0, 100% completion
+  check("picky ramps: solid synthetic clip scores 80-95, not 96+", rep.score >= 80 && rep.score <= 95, rep.score);
+  check("picky ramps: 4.6 in of flight scores ~74 not ~82", rep.subs["Jump (flight)"] <= 76, rep.subs);
+  check("picky ramps: completion dominates (weight .35 shows in subs list order)", Object.keys(rep.subs).at(-1) === "Chain completion", rep.subs);
 }
 
 /* ── 5. rep-test mode: the headline is a COUNT, the window picks the count ── */

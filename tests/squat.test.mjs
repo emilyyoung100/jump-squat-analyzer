@@ -321,10 +321,11 @@ const repBno = analyzeBurpee(burpeeClip(2, false), CFG({}));
 check("burpee: missing link rejected and named",
   repBno.reps.length === 2 && repBno.reps.every(r => /no jump/.test(r.why)), JSON.stringify(repBno.reps.map(r => r.why)));
 check("burpee: chain completion scored honestly", repBno.subs["Chain completion"] === 0, repBno.subs["Chain completion"]);
-/* Checklist §2: zero complete chains must not carry a composite to a misleading grade —
-   the halves stay as sub-scores, but the overall grade is withheld, not capped. */
-check("burpee with zero complete chains: the composite is withheld, not earned by the halves",
-  repBno.score === null && /none completed/.test(repBno.noGrade || ""), `${repBno.score} · ${repBno.noGrade}`);
+/* rules-0.9.3 (coach's call): zero complete chains is GRADED LOW, not withheld —
+   chain completion (.35 weight) drags the composite to what the film deserves.
+   The halves stay visible as sub-scores; noGrade is never set while rows exist. */
+check("burpee with zero complete chains: graded LOW, not withheld (rules-0.9.3)",
+  repBno.score !== null && repBno.score <= 59 && repBno.noGrade === null, `${repBno.score} · ${repBno.noGrade}`);
 check("burpee with complete chains still earns its composite", repBp.score != null && repBp.score > 0, String(repBp.score));
 check("burpee with no flight: the clearance row claims no height rather than correcting nothing",
   (() => { const r = repBno.metrics.find(m => m[0] === "Takeoff clearance line");
