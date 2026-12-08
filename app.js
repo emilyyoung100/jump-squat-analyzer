@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.14 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.15 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -2236,32 +2236,42 @@ function analyzeBurpee(samples, cfg) {
     ...(cfg.variant && cfg.variant !== "auto" && cfg.variant !== measured && rows.some(r => r.variant) ? [{ tier: "info", txt: `You filtered for ${cfg.variant === "knee" ? "on-the-knees" : "standard (toes)"} push-ups, but the clip mostly shows the ${measured === "knee" ? "knee variation" : "standard position"} — every rep was still judged against the line its own floor phase actually used, so the flags stay honest.` }] : [])
   ];
 
+  /* Athlete-facing cues, rewritten at the coach's request (v0.9.15): every card reads
+     MEASURED → WHAT THAT MEANS → DO THIS. The math appears in words ("hang time sets
+     the height"), heights are compared to things from a gym bag, and seconds are
+     compared to claps and Mississippi-counts. Same numbers a coach would audit, in the
+     language a 16-year-old actually uses. Plain text on purpose — these tips also
+     print into the txt and PDF exports, where markup would be noise. */
+  const cmpIn = i => i <= 2.5 ? "a phone lying flat" : i <= 5 ? "a standing soda can" :
+    i <= 8 ? "a shoebox" : i <= 12 ? "a basketball" : i <= 18 ? "a traffic cone" : "two yoga blocks stacked";
+  const cmpS = s => s >= 2 ? "enough time to say 'one-Mississippi' out loud" :
+    s >= 1 ? "a whole 'one-Mississippi'" : s >= 0.6 ? "two hand claps" : "one hand clap";
   const F = [];
   const add = (level, area, tip, t = null) => F.push({ level, area, tip, t });
   if (elbowMed !== null) {
-    if (elbowMed > 100) add("bad", "Push-up", `The chest is not going down — elbow only reaches ${elbowMed.toFixed(0)}°. Lead with the chest, elbows back at ~45°, until a fist clears the floor. Half reps build half results.`, cueT.push);
-    else add("good", "Push-up", `Solid push-up depth (elbow ${elbowMed.toFixed(0)}°) — the hard half of the burpee is honest here.`, cueT.push);
+    if (elbowMed > 100) add("bad", "Push-up", `Measured: your elbow only closed to ${elbowMed.toFixed(0)}° at the bottom. What that means: your chest stayed well above fist-height off the floor — a full rep bends the elbow to about 90°, where a fist could slide under your chest. Do this: elbows back at about 45° (not flared out), lower until your chest passes BELOW your elbows, then push. Half reps build half results.`, cueT.push);
+    else add("good", "Push-up", `Measured: elbow ${elbowMed.toFixed(0)}° at the bottom. What that means: your chest came down to about fist-height — that is a real push-up. Do this: keep it; the hard half of the burpee is honest here.`, cueT.push);
   }
   if (getUpMed !== null) {
-    if (getUpMed > 2) add("warn", "Transition", `${getUpMed.toFixed(1)} s from floor to takeoff — that is recovery, not a burpee. Feet recover with the hips low, then jump; think 'push, snap, fly'.`, cueT.trans);
-    else add("good", "Transition", `${getUpMed.toFixed(2)} s floor→air — the snap that makes burpees conditioning AND power.`, cueT.trans);
+    if (getUpMed > 2) add("warn", "Transition", `Measured: ${getUpMed.toFixed(1)} seconds from the bottom of the push-up to your feet leaving the floor — that is ${cmpS(getUpMed)}. What that means: the floor became a rest stop; the video shows recovery, not a burpee. Do this: at the bottom, snap your feet in UNDER your hips (not wide), keep the hips low, and leave the ground the instant your feet land — 'push, snap, fly' on one beat.`, cueT.trans);
+    else add("good", "Transition", `Measured: ${getUpMed.toFixed(2)} seconds from floor to air — about ${cmpS(getUpMed)}. What that means: no brakes between the push and the jump — that snap is what makes a burpee power, not just punishment. Do this: keep the beat; a metronome count of 'two!' off the floor matches this.`, cueT.trans);
   } else if (!rows.some(r => r.f))
     /* No floor phase anywhere in the clip: there is nothing to time a floor→air
        transition FROM. Saying "no jump followed the push-up" here would blame the
        athlete for the exact opposite of what the film shows. */
-    add("bad", "Transition", "The chain never starts on the floor, so there is no floor-to-air transition to time — the jumps in this clip have no plank in front of them. Either the push-up happens out of shot or the horizontal position is lost; retake from the side with the whole body in frame.", cueT.trans);
-  else add("bad", "Transition", "No jump followed the floor work — that is a push-up, not a burpee. Finish the chain: recover the feet and leave the ground.", cueT.trans);
+    add("bad", "Transition", "Measured: no plank/push-up position anywhere in this clip — the jumps have no floor phase in front of them. What that means: either the push-up happened out of shot or the camera lost the horizontal position. Do this: refilm from the side, whole body in frame, starting the video BEFORE you drop to the floor.", cueT.trans);
+  else add("bad", "Transition", "Measured: floor work, then no feet-off-floor jump after it. What that means: that is a push-up, not a burpee — the jump is the second half of the rep. Do this: finish every rep by leaving the ground, even if the jump gets small as you fatigue.", cueT.trans);
   if (hMed !== null) {
-    if (hMed * 100 < 6) add("warn", "Jump", `Only ${showIn(hMed * 100)} of height off the floor — the legs are saved by the time the jump comes. Keep the hips low through the recovery so the countermovement is loaded.`, cueT.jump);
-    else add("good", "Jump", `${showIn(hMed * 100)} of jump height at the end of a burpee is real posterior-chain power under fatigue.`, cueT.jump);
+    if (hMed * 100 < 15) add("warn", "Jump", `Measured: about ${showIn(hMed * 100)} off the floor — roughly ${cmpIn(hMed * 100 / 2.54)}. The math: hang time sets the height, and you were off the ground for ${flightMed !== null ? (flightMed * 1000).toFixed(0) + " ms" : "barely any time"}. What that means: the legs are saved by the time the jump comes. Do this: land the feet outside the hands and reverse IMMEDIATELY — bounce, don't park — then jump tall through the hips.`, cueT.jump);
+    else add("good", "Jump", `Measured: about ${showIn(hMed * 100)} off the floor at the end of a burpee — roughly ${cmpIn(hMed * 100 / 2.54)} of air, timed from ${flightMed !== null ? (flightMed * 1000).toFixed(0) + " ms" : "the flight"} of hang time. What that means: real power when tired, which is exactly what a conditioning test rewards. Do this: keep finishing every rep with that jump, including the last one.`, cueT.jump);
   } else if (feat && feat.hipRise !== null)
     /* The chains' average height is empty (no compliant chain), but the film still has
        a jump in it and the graph shows it — say what was measured and why the score
        could not use it, and put a snapshot on the frame the jump is about. */
-    add("info", "Jump", `${showIn(feat.hipRise * 100)} of hip rise on the jump this clip does contain. Its flight time disagrees with that, so the height the score would use is withheld and the graph is drawn without a dashed flight arc — read the SHAPE of the countermovement and landing there.`, cueT.jump);
+    add("info", "Jump", `Measured: your hips rose about ${showIn(feat.hipRise * 100)} on the jump this clip contains, but the hang-time math does not agree with that rise — so the score shows no height instead of guessing. What that means: that disagreement is a CAMERA problem (zoom, pan, or feet leaving the frame), not your form. Do this: refilm with the whole body in frame at all times and the phone will settle the question.`, cueT.jump);
   if (sagMed !== null && sagMed > 0.10) add("warn", "Plank line", variant === "knee"
-    ? `Hips push ${showIn(sagMed * 100)} above the knee→shoulder line — the pike replaces the push-up. The knee→hip→shoulder line should stay straight and lower as one piece; brace the abs and drop the chest, not the hips.`
-    : `Hips sag ${showIn(sagMed * 100)} below the shoulder→ankle line — the core quits mid-chain. Brace before the drop, squeeze glutes at the bottom.`, cueT.sag);
+    ? `Measured: your hips sat about ${showIn(sagMed * 100)} ABOVE the knee-to-shoulder line at the bottom. What that means: the pike replaced the push-up — the body folded at the waist instead of dropping as one piece. Do this: start in a straight knee-to-shoulder line and keep it; the whole body lowers together, chest first. If the only way to get the chest down is to pike, go smaller: drop from the knees only as far as the line holds.`
+    : `Measured: your hips sagged about ${showIn(sagMed * 100)} BELOW the straight shoulder-to-ankle line — roughly ${cmpIn(sagMed * 100 / 2.54)} of dip. What that means: a banana plank, not a straight one — the core quit mid-rep and the lower back took the work. Do this: squeeze the glutes BEFORE your chest comes down and lower the whole body as one panel, chest and hips arriving together.`, cueT.sag);
   const missing = rows.filter(r => !r.compliant && /no jump|air with no/.test(r.why)).length;
   if (missing) add("warn", "Chain completion", `${missing} of ${rows.length} chains skipped a link — each is listed in the breakdown with what is missing. A burpee with the jump removed is a different exercise; the score should not pretend otherwise.`, cueT.miss);
   if (noChain) add("bad", "Chain completion", `None of the ${rows.length} attempted chain${rows.length === 1 ? " was" : "s were"} complete, so Chain Completion scored 0/100 — that component is 35% of this grade, and the composite you see IS the value of an incomplete burpee day, not a measurement failure. Fix the named missing link (push-up or jump) on the breakdown rows and the number moves by itself.`, cueT.miss);
@@ -2352,9 +2362,9 @@ function analyzeBurpee(samples, cfg) {
     }
     add(counted.length === 0 ? "bad" : counted.length >= 10 ? "good" : "info", "Rep test",
       counted.length === 0
-        ? `Zero complete chains inside the ${capLabel} window — ${rows.length ? "the clip has burpee-shaped movement in it, but every row in the breakdown says which link (push-up or jump) was missing, so the fix is visible" : "no burpee movement detected at all"}. Nothing to pace; that is what the test measured.`
-        : `${counted.length} burpees in ${dur.toFixed(0)} s (${pace.toFixed(1)} / min)${fatigue !== null ? `, last third ${fatigue >= 0 ? `${fatigue.toFixed(0)}% slower` : `${Math.abs(fatigue).toFixed(0)}% faster`} than the first` : ""}.${counted.length >= 10 ? " Strong work capacity — to keep progressing, re-test at the SAME length and chase the count, or drop to 60 s and chase the pace." : " To progress, re-test the same length in a week and beat this number — the history below tracks it."}`, null);
-    add("info", "Testing honestly", `One camera view and one clip cannot see everything: reps where the plank lost its feet to the camera angle still counted if BOTH links were detected, and rows say "not counted — chain incomplete" when a link went unseen. If a rep you KNOW you completed is marked not counted, it was a detection miss, not a judgement — check the row's video seek before believing the count low.`, null);
+        ? `Measured: 0 counted burpees in the ${capLabel} window. ${rows.length ? "The clip has burpee-shaped movement in it, and every breakdown row names WHICH link went missing — the push-up or the jump." : "No burpee movement was detected at all."} What that means: the count is the result — nothing to pace yet. Do this: press ▶ on the flagged rows to see what the camera saw, fix that one link, run it again.`
+        : `Measured: ${counted.length} burpees in ${dur.toFixed(0)} seconds — about ${pace.toFixed(1)} per minute${fatigue !== null ? `, and your last third ran ${fatigue >= 0 ? `${fatigue.toFixed(0)}% slower` : `${Math.abs(fatigue).toFixed(0)}% faster`} than your first third` : ""}. What that means: ${fatigue > 20 ? "the fade is real and it starts where the rep splits jump — the breakdown rows show the exact rep" : "you held your pace — the engine is bigger than the drill"}${counted.length >= 10 ? ". Strong work capacity" : ""}. Do this: same test, same phone spot, in 7 days — beat this number, then change the drill. The history panel tracks it for you.`, null);
+    add("info", "What 'not counted' means", `The camera counts a burpee only when it can SEE both links — the chest-to-floor part and the feet-off-floor part. A rep marked 'not counted — chain incomplete' may be a rep you absolutely did; it just means one link was hidden (hands over arms, feet out of frame). Do this before believing the count low: press ▶ on that row and look. Your eyes beat the estimate — and if the video is right, tell the coach; the raw landmark export settles it.`, null);
   }
   rep.feedback = F;
   return rep;

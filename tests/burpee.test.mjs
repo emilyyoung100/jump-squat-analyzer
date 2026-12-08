@@ -169,6 +169,10 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
   check("clean clip: flight ≈330 ms", Math.abs(parseFloat(metric(rep, "Flight time")) - 330) < 60, metric(rep, "Flight time"));
   check("clean clip: both reps compliant", rep.reps.length === 2 && rep.reps.every(r => r.compliant), rep.reps);
   check("clean clip: no-grade withheld is null", rep.noGrade === null, rep.noGrade);
+  check("athlete voice: form cues read Measured → Do this, not lab report",
+    rep.feedback.filter(f => /^Push-up$|^Transition$|^Jump$|^Plank line$/.test(f.area))
+      .every(f => /^Measured:/.test(f.tip) && /Do this:/.test(f.tip)),
+    rep.feedback.map(f => f.tip.slice(0, 40)));
 }
 
 /* ── 2. occluded plank feet must not erase the jump (floor-line percentile) ─ */
