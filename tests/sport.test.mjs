@@ -141,6 +141,75 @@ const cue = (rep, area) => rep.feedback.filter(f => f.area === area);
     /two frames you confirmed/.test(rep.caveat), (rep.caveat || "").slice(0, 120));
 }
 
+/* 3b ── Out-of-order marks are NOT half-applied: a landing at or before the takeoff
+       (what happens when the athlete re-marks the takeoff later than an existing
+       landing) cannot time a flight, so the pair is ignored as a pair and the report
+       says what the detector saw. This is the invariant the review panel's ✕ reset
+       chips and the auto-dropped stale landing exist to keep the athlete from hitting. */
+{
+  const rep = analyzeJump(gameClip(), { ...CFG("general"), manual: { takeoffT: 1.1, landT: 0.8 } });
+  check("out-of-order marks: never scored as a backwards flight", !(rep.score > 0), String(rep.score));
+  check("out-of-order marks: manual pair discarded, not silently partial",
+    !rep.manualUsed && !/athlete-confirmed/.test(rep.method || ""), rep.method);
+  check("out-of-order marks: the reason comes from the detector, not the marks",
+    !/two frames you confirmed/.test(rep.caveat || ""), (rep.caveat || "").slice(0, 120));
+}
+
+/* 3c ── The mark BUTTONS, not just the scorer: the review panel keeps its marks in one
+       object, and the state machine that owns them is lifted the same way so the rule
+       "the pair you leave behind is always usable" is pinned. This is the bug that made
+       the takeoff feel unfixable without a page reload — re-marking the takeoff after an
+       existing landing used to leave a backwards pair that the scorer silently refused. */
+{
+  const mk = new Function("frameEcho", '"use strict";' + [
+    `const reviewMarks = { plantT: null, takeoffT: null, landT: null };`,
+    `let marksNote = "";`,
+    `const MARK_LABEL = { takeoffT: "takeoff", landT: "landing", plantT: "plant" };`,
+    `const paintMarks = () => {};`,          // DOM side is wiring-check's job; state is this one
+    grab("function setMark"),
+    grab("function clearMark"),
+    grab("function clearReviewMarks"),
+    `return { m: reviewMarks, setMark, clearMark, clearReviewMarks, note: () => marksNote };`,
+  ].join("\n"))(() => {});
+  const { m } = mk;
+
+  mk.setMark("takeoffT", 0.90); mk.setMark("landT", 1.20);
+  check("marks: a normal pair survives", m.takeoffT === 0.90 && m.landT === 1.20 && mk.note() === "", JSON.stringify(m));
+
+  mk.setMark("takeoffT", 1.50);   // the fix: takeoff moved PAST the landing
+  check("marks: re-marking the takeoff past the landing cannot leave a backwards pair",
+    m.takeoffT === 1.50 && m.landT === null, JSON.stringify(m));
+  check("marks: it says so, in the echo, instead of going quiet",
+    /landing was cleared/i.test(mk.note()), mk.note().slice(0, 90));
+
+  mk.setMark("landT", 1.80);
+  check("marks: re-marking the landing keeps the takeoff", m.takeoffT === 1.50 && m.landT === 1.80, JSON.stringify(m));
+
+  mk.clearMark("landT");
+  check("✕ reset landing: only the landing goes", m.landT === null && m.takeoffT === 1.50, JSON.stringify(m));
+
+  mk.setMark("landT", 1.80); mk.clearMark("takeoffT");
+  check("✕ reset takeoff: takes the now-untimed landing with it (and explains why)",
+    m.takeoffT === null && m.landT === null && /landing with it/i.test(mk.note()),
+    [JSON.stringify(m), mk.note().slice(0, 60)]);
+
+  mk.setMark("plantT", 0.40); mk.setMark("takeoffT", 0.90); mk.setMark("landT", 1.20);
+  mk.clearMark("plantT");
+  check("✕ reset plant: the pair it protects is untouched",
+    m.plantT === null && m.takeoffT === 0.90 && m.landT === 1.20, JSON.stringify(m));
+
+  mk.setMark("plantT", 1.40);   // later than the takeoff — the scorer would drop it anyway
+  check("plant after takeoff: refused with a reason, not stored as dead weight",
+    m.plantT === null && /has to sit BEFORE the takeoff/.test(mk.note()), [m.plantT, mk.note().slice(0, 60)]);
+
+  mk.clearReviewMarks();
+  check("Clear all: wipes the three, and stays quiet when a new clip just replaced them",
+    m.plantT === null && m.takeoffT === null && m.landT === null && mk.note() === "", JSON.stringify(m));
+  mk.clearReviewMarks(true);
+  check("Clear all (pressed by hand): tells the athlete nothing needs a reload",
+    /Analyze again/.test(mk.note()) && /reload/.test(mk.note()), mk.note().slice(0, 90));
+}
+
 /* 4 ── Approach mode cues (feedback #3): last-two-steps/plant, arm, landing —
       no squat-depth or stance prescription from a broadcast camera. */
 {

@@ -37,6 +37,9 @@ video{width:100%;height:100%;background:#000;border-radius:10px;border:1px solid
 .btn.warn{background:var(--warn);color:#241a00}
 .btn.warn:disabled{opacity:.5;cursor:wait}
 .btn.ghost:disabled{opacity:.4;cursor:not-allowed}
+/* tiny per-mark reset chips (✕ reset takeoff / landing / plant) — they sit in the same
+   row as the mark buttons and must not read as second equal-weight actions */
+.btn.mini{padding:5px 11px;font-size:.78rem;border-radius:8px;opacity:.85}
 .warnrow{color:#ff7b72 !important;font-weight:600}
 .hidden{display:none!important}
 .run-row{display:flex;gap:16px;align-items:center;flex-wrap:wrap}

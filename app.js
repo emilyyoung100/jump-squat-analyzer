@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.17 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.18 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -4298,6 +4298,23 @@ function renderReport(rep) {
     $("scoreSummary").textContent = rep.test
       ? `Big number = completed burpees (push-up AND jump detected) that started inside the ${rep.test.capLabel} window — the clock starts at your first rep, not at video start. Form flags stay on the breakdown rows as warnings; only a MISSING LINK (no push-up or no jump) takes a rep out of the count. Re-test this same length to build the reps-over-time trend in the history panel below.`
       : `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
+    /* A clean tripod jump that validated on its own never gets the manual-mark panel
+       (it is clutter when the detector is right) — but "the detector is right" is not
+       always the athlete's read, and with no way to open the panel the only way back to
+       the takeoff frame was reloading the page. One button, only where the panel is
+       hidden, and it opens the same review the withheld grade gets. */
+    if (/Jump/.test(rep.mode || "") && !rep.test && !/Jump analysis/i.test(rep.mode || "") &&
+        reviewMarks.takeoffT == null) {
+      $("scoreSummary").insertAdjacentHTML("beforeend",
+        ` <div class="run-row" style="margin-top:8px"><button class="btn ghost" id-revealReview>🎯 Check or change the takeoff / landing marks</button>` +
+        `<span class="note">The detector got a clean flight here, so the frame-review panel stayed hidden. Open it to step frame by frame and mark the two moments yourself — your marks outrank the detection, and ✕ under any mark resets that one alone. Press ▶ Analyze again afterwards.</span></div>`);
+      $("scoreSummary").querySelector("[id-revealReview]").onclick = () => {
+        $("reviewPanel").classList.remove("hidden");
+        paintMarks();
+        $("reviewPanel").scrollIntoView({ behavior: "smooth", block: "center" });
+        status("Step ⏴/⏵ one analyzed frame at a time. Mark ① takeoff where the feet leave the floor, ② landing at the first frame the foot is back down, then ▶ Analyze again — it reuses the pose data and re-scores in seconds.");
+      };
+    }
   }
 
   /* A sub-score can be null — "not measured" is a result, and it is shown as one rather
@@ -5244,12 +5261,72 @@ window.__jl = {
    the PDF alike, so the app and the report can never disagree about which
    frames the flight was timed between. */
 const reviewMarks = { plantT: null, takeoffT: null, landT: null };
-function clearReviewMarks() { reviewMarks.plantT = reviewMarks.takeoffT = reviewMarks.landT = null; paintMarks(); }
+/* A mark is a decision about two frames, and athletes get them wrong — the old
+   design offered only Clear marks (all three at once) and "press ① again", which
+   had a trap in it: re-marking the takeoff PAST an existing landing leaves a pair
+   the scorer refuses to use (analyzeJump needs landing > takeoff), so the clip fell
+   back to the auto-detector and the takeoff looked un-fixable except by reloading
+   the page. Now every mark resets on its own, and an ordering that would void the
+   pair drops the stale half and says so instead of failing silently. */
+let marksNote = "";
+const MARK_LABEL = { takeoffT: "takeoff", landT: "landing", plantT: "plant" };
+function setMark(key, t) {
+  marksNote = "";
+  reviewMarks[key] = t;
+  if (key === "takeoffT" && reviewMarks.landT != null && reviewMarks.landT <= t + 0.02) {
+    const was = reviewMarks.landT;
+    reviewMarks.landT = null;
+    marksNote = `Takeoff reset to ${t.toFixed(3)} s. The landing mark was at ${was.toFixed(3)} s — ` +
+      `at or before the new takeoff, and a flight timed backwards is not a jump, so the landing was ` +
+      `cleared for you. Step ⏵ to the first frame the foot is back down and press ② ▼ landing. ` +
+      `(Marks out of order are IGNORED entirely and the app reverts to its own detection — that is ` +
+      `the usual reason a takeoff seems impossible to change.)`;
+  }
+  if (key === "plantT" && reviewMarks.takeoffT != null && t >= reviewMarks.takeoffT) {
+    reviewMarks.plantT = null;
+    marksNote = `A plant mark has to sit BEFORE the takeoff (${reviewMarks.takeoffT.toFixed(3)} s) — it is the last foot contact ` +
+      `of the approach. What you just pressed was after it, so nothing was stored; step ⏴ back to that contact frame and press 👣 again.`;
+  }
+  frameEcho(); paintMarks();
+}
+function clearMark(key) {
+  marksNote = "";
+  reviewMarks[key] = null;
+  if (key === "takeoffT" && reviewMarks.landT != null) {
+    reviewMarks.landT = null;
+    marksNote = `Takeoff cleared — and the landing with it, because a landing with nothing to time from scores nothing. ` +
+      `Step ⏴/⏵ to the first frame the feet are off the floor and press ① ▲ takeoff, then mark ② ▼ landing after it. ` +
+      `Press ▶ Analyze again when both are set.`;
+  } else {
+    const lab = MARK_LABEL[key];
+    marksNote = `${lab[0].toUpperCase()}${lab.slice(1)} mark cleared — the button reads — again. ` +
+      (key === "plantT"
+        ? "The approach-rhythm cue goes back to n/a; press ▶ Analyze again to re-score without it."
+        : `Step ⏴/⏵ to the right ${lab} frame and press ${key === "takeoffT" ? "① ▲ takeoff" : "② ▼ landing"}` +
+          ` at the player position to replace it, then ▶ Analyze again.`);
+  }
+  frameEcho(); paintMarks();
+}
+function clearReviewMarks(announced) {
+  reviewMarks.plantT = reviewMarks.takeoffT = reviewMarks.landT = null;
+  marksNote = announced
+    ? "All marks cleared — the app is back to what the camera detected on its own. Re-mark from the player position, or press ▶ Analyze again to re-score with no manual marks. Neither needs a page reload."
+    : "";
+  paintMarks();
+}
 function paintMarks() {
   const fmt = v => v == null ? "—" : v.toFixed(3) + " s";
   $("markTakeBtn").textContent = `① ▲ takeoff: ${fmt(reviewMarks.takeoffT)}`;
   $("markLandBtn").textContent = `② ▼ landing: ${fmt(reviewMarks.landT)}`;
   $("markPlantBtn").textContent = `👣 plant (optional): ${fmt(reviewMarks.plantT)}`;
+  /* Per-mark reset chips appear only under marks that exist — a row of ✕ buttons
+     for blanks would be noise, and the point is "undo THIS one" without touching
+     the frames that were right. */
+  $("markResetRow").classList.toggle("hidden",
+    reviewMarks.plantT == null && reviewMarks.takeoffT == null && reviewMarks.landT == null);
+  $("clearTakeBtn").classList.toggle("hidden", reviewMarks.takeoffT == null);
+  $("clearLandBtn").classList.toggle("hidden", reviewMarks.landT == null);
+  $("clearPlantBtn").classList.toggle("hidden", reviewMarks.plantT == null);
   /* One step at a time: landing is meaningless before a takeoff exists to time from,
      and marking both on the same frame (the old 0-ms trap) should be impossible. */
   const landBtn = $("markLandBtn");
@@ -5258,10 +5335,11 @@ function paintMarks() {
   const e = $("reviewEcho");
   if (!e) return;
   e.classList.remove("warnrow");
+  if (marksNote) { e.classList.add("warnrow"); e.textContent = "⚠ " + marksNote; return; }
   if (reviewMarks.takeoffT == null) {
     e.textContent = "Step ⏴/⏵ to the FIRST frame where the feet are visibly off the floor → press ① ▲ takeoff. Then step forward to the first frame the foot is back down → press ② ▼ landing. Then press ▶ Analyze again — it reuses the pose data and re-scores in seconds.";
   } else if (reviewMarks.landT == null) {
-    e.textContent = `Takeoff set at ${reviewMarks.takeoffT.toFixed(3)} s. Now step ⏵ forward to the FIRST frame the foot is back on the floor, then press ② ▼ landing. (If you picked the wrong takeoff frame, press it again at the right spot, or Clear marks to start over.)`;
+    e.textContent = `Takeoff set at ${reviewMarks.takeoffT.toFixed(3)} s. Now step ⏵ forward to the FIRST frame the foot is back on the floor, then press ② ▼ landing. (Wrong takeoff frame? Step ⏴/⏵ back to the right one and press ① again — or ✕ reset takeoff to start that mark over without losing anything else.)`;
   } else {
     const ms = (reviewMarks.landT - reviewMarks.takeoffT) * 1000;
     if (ms <= 0) {
@@ -5286,10 +5364,13 @@ function frameStep(dt) {
 function frameEcho() { const e = $("frameEcho"); if (e) e.textContent = srcVideo.currentTime.toFixed(3) + " s"; }
 $("stepBackBtn").onclick = () => frameStep(-1);
 $("stepFwdBtn").onclick = () => frameStep(1);
-$("markPlantBtn").onclick = () => { reviewMarks.plantT = srcVideo.currentTime; frameEcho(); paintMarks(); };
-$("markTakeBtn").onclick = () => { reviewMarks.takeoffT = srcVideo.currentTime; frameEcho(); paintMarks(); };
-$("markLandBtn").onclick = () => { reviewMarks.landT = srcVideo.currentTime; frameEcho(); paintMarks(); };
-$("clearMarksBtn").onclick = clearReviewMarks;
+$("markPlantBtn").onclick = () => setMark("plantT", srcVideo.currentTime);
+$("markTakeBtn").onclick = () => setMark("takeoffT", srcVideo.currentTime);
+$("markLandBtn").onclick = () => setMark("landT", srcVideo.currentTime);
+$("clearMarksBtn").onclick = () => clearReviewMarks(true);
+$("clearTakeBtn").onclick = () => clearMark("takeoffT");
+$("clearLandBtn").onclick = () => clearMark("landT");
+$("clearPlantBtn").onclick = () => clearMark("plantT");
 srcVideo.addEventListener("seeked", frameEcho);
 
 $("analyzeBtn").onclick = async () => {

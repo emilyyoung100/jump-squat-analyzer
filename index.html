@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.17" />
+<link rel="stylesheet" href="style.css?v=0.9.18" />
 </head>
 <body>
 <header>
@@ -81,7 +81,7 @@
     </div>
     <div id="reviewPanel" class="hidden">
       <h3>Review the frames — confirm the takeoff &amp; landing</h3>
-      <p class="note">Automatic takeoff/landing detection can be fooled by zooming, panning or shaky cameras — and on a 30&nbsp;fps clip the whole flight is only ~10 frames, so one frame changes the height a lot. Confirm the two moments yourself: step frame by frame and mark them in order below. Your marks outrank the detected ones, and the height is then timed from the flight alone, which no pixel scale can inflate.</p>
+      <p class="note">Automatic takeoff/landing detection can be fooled by zooming, panning or shaky cameras — and on a 30&nbsp;fps clip the whole flight is only ~10 frames, so one frame changes the height a lot. Confirm the two moments yourself: step frame by frame and mark them in order below. Your marks outrank the detected ones, and the height is then timed from the flight alone, which no pixel scale can inflate. Marked the wrong frame? Step ⏴/⏵ back to the right one and press that button again, or press ✕ under a mark to reset that one alone — nothing needs a page reload, and the two marks only have to keep their order (landing after takeoff).</p>
       <div class="run-row">
         <button id="stepBackBtn" class="btn ghost" title="Step back one analyzed frame">⏴ frame</button>
         <span id="frameEcho" class="echo">0.000 s</span>
@@ -91,7 +91,13 @@
         <button id="markTakeBtn" class="btn ghost">① ▲ takeoff: —</button>
         <button id="markLandBtn" class="btn ghost" disabled>② ▼ landing: —</button>
         <button id="markPlantBtn" class="btn ghost" title="Optional: for run-up jumps, mark the final foot contact before takeoff to unlock the approach-rhythm cue">👣 plant (optional): —</button>
-        <button id="clearMarksBtn" class="btn ghost">Clear marks</button>
+        <button id="clearMarksBtn" class="btn ghost" title="Forget all three marks and start the review over">Clear all marks</button>
+      </div>
+      <div class="run-row hidden" id="markResetRow">
+        <span class="note">Fix one mark without losing the others:</span>
+        <button id="clearTakeBtn" class="btn ghost mini hidden" title="Forget only the takeoff mark — the landing and plant stay where they are">✕ reset takeoff</button>
+        <button id="clearLandBtn" class="btn ghost mini hidden" title="Forget only the landing mark — step forward and mark it again">✕ reset landing</button>
+        <button id="clearPlantBtn" class="btn ghost mini hidden" title="Forget the optional plant mark">✕ reset plant</button>
       </div>
       <p id="reviewEcho" class="note">Marks use the player's current position. Once takeoff AND landing are marked, press ▶ Analyze again — it reuses the pose data already tracked and re-scores on your frames.</p>
     </div>
@@ -357,9 +363,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.17 · scoring rules rules-0.9.4 (jump ramp unit-fixed to true inches; get-up clock starts at the push-up bottom; un-agreed flights cannot score) · athlete rep counter for chain completion · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence, athlete-plain-language (Measured→Means→Do this) · local session history + CSV record · burpee rep test with reps-over-time trend · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.18 · scoring rules rules-0.9.4 (jump ramp in true inches; get-up clock from the push-up bottom; un-agreed flights cannot score) · frame review with per-mark reset (✕ takeoff / landing / plant without reloading) · athlete rep counter for chain completion · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence, athlete-plain-language (Measured→Means→Do this) · local session history + CSV record · burpee rep test with reps-over-time trend · per-trial raw landmark export · failure ledger · processing time recorded · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.17"></script>
+<script type="module" src="app.js?v=0.9.18"></script>
 </body>
 </html>
