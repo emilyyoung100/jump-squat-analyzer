@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.18 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.19 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -86,16 +86,17 @@ document.querySelectorAll(".tab").forEach(btn => {
        reads as a bug — and invites reading one mode's results as another's. On a
        real mode switch, clear the working pass (the pose cache survives, so
        re-analyzing the same clip stays fast) and wipe the painted skeleton. */
-    if (prevTab !== activeTab && prevTab !== "guide" && activeTab !== "guide") {
-      samples = []; samplesInfo = null;
-      /* clearRect obeys the canvas transform, and the last paint left a scaled,
-         offset one in place — clearing without resetting it only wipes part of
-         the old skeleton, which then reappears the moment the overlay un-hides.
-         Reset to identity FIRST, then clear the true full canvas. */
-      octx.setTransform(1, 0, 0, 1, 0, 0);
-      octx.clearRect(0, 0, overlay.width, overlay.height);
-      overlay.classList.add("hidden");
-      $("reviewPanel").classList.add("hidden");
+    if (prevTab !== activeTab && prevTab !== "guide" && activeTab !== "guide" && running) {
+      /* The sampler owns the playhead for the length of a run; wiping its samples
+         mid-pass produces a report built from a half-cleared pass. The tab UI still
+         switches (that is what was clicked), the working pass is left alone. */
+      status(`Switched to ${btn.textContent.replace(/^\S+\s/, "")} while an analysis is still running — that run reports into the mode it started in. Press ✕ Cancel first to measure this clip in the new mode.`);
+    } else if (prevTab !== activeTab && prevTab !== "guide" && activeTab !== "guide") {
+      /* clearWorkingPass() is what makes that status line true: it empties the pass,
+         wipes the painted skeleton, hides the review panel AND drops lastReport, so a
+         Jump → Squat → Jump round trip cannot re-show a report whose ▶ show frame
+         buttons seek an emptied sample list. */
+      clearWorkingPass();
       status(`Switched to ${btn.textContent.replace(/^\S+\s/, "")} — the previous mode's overlay and report are cleared. Press ▶ Analyze to measure this clip in the new mode (the pose pass may reuse the tracked landmarks, so it is fast).`);
     }
     $("results").classList.toggle("hidden", !lastReport || lastReport.tab !== activeTab || activeTab === "guide");
@@ -105,6 +106,29 @@ document.querySelectorAll(".tab").forEach(btn => {
 /* =========================================================
    VIDEO INPUT
 ========================================================= */
+/* One place that forgets a clip's leftovers. A report, a painted skeleton and an open
+   review panel all belong to the clip and mode that produced them, and TWO paths need
+   to forget them: switching mode (which did) and loading a different file (which
+   forgot the samples, the overlay, the report and the panel). The file path's gap was
+   visible: analyze clip A, choose clip B, press play — clip A's skeleton is painted
+   over clip B, because the overlay un-hides whenever a sample list exists, and the
+   whole results panel still showed clip A's numbers under clip B's filename. */
+function clearWorkingPass() {
+  samples = []; samplesInfo = null; lastReport = null;
+  /* clearRect obeys the canvas transform, and the last paint left a scaled, offset one
+     in place — clearing without resetting it only wipes part of the old skeleton, which
+     then reappears the moment the overlay un-hides. Reset to identity FIRST. */
+  octx.setTransform(1, 0, 0, 1, 0, 0);
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  overlay.classList.add("hidden");
+  $("reviewPanel").classList.add("hidden");
+  $("results").classList.add("hidden");
+}
+
+/* The analysis in flight, if any. Loading a new clip awaits this instead of yanking
+   srcVideo.src out from under a sampler that is mid-seek — that race produced stalled
+   decodes and timestamps from two different videos in one sample list. */
+let runPromise = null;
 /* Can this browser actually decode the file? iPhone records H.265/HEVC: the container
    opens fine (so duration is known and the UI looks happy) but no picture ever decodes,
    which otherwise shows up as an analysis that never finishes. Test one real frame. */
@@ -222,9 +246,14 @@ $("convertBtn").onclick = convertClip;
 $("fileInput").onchange = async e => {
   const f = e.target.files[0];
   if (!f) return;
+  if (runPromise) {
+    status("Waiting for the analysis in progress to settle — press ✕ Cancel to load this clip sooner.");
+    await runPromise.catch(() => {});
+  }
   lastFile = f;
   srcVideo.src = URL.createObjectURL(f);
   videoName = f.name;
+  clearWorkingPass();    // the previous clip's report, skeleton and marks are not this clip's
   clearReviewMarks();   // marks belong to the clip they were taken on
   poseCache = null;
   srcVideo.classList.remove("hidden");
@@ -258,6 +287,11 @@ $("fileInput").onchange = async e => {
 };
 
 $("camBtn").onclick = async () => {
+  /* getUserMedia takes a second or two and shows nothing while it waits. Without this
+     guard a double-click opens the camera TWICE, keeps only the second stream in
+     camStream, and the first one keeps the camera light on with nothing left to stop
+     it except closing the tab. */
+  $("camBtn").disabled = true;
   let camFps = 30;
   try {
     camStream = await navigator.mediaDevices.getUserMedia({
@@ -265,12 +299,16 @@ $("camBtn").onclick = async () => {
     });
     camFps = Math.round(camStream.getVideoTracks()[0].getSettings().frameRate || 30);
   } catch (err) {
+    $("camBtn").disabled = false;
     status("Camera blocked: " + err.message, true); return;
   }
+  $("camBtn").disabled = false;
   const cam = $("camVideo");
   cam.srcObject = camStream; cam.play();
   $("camWrap").classList.remove("hidden");
   $("recBtn").classList.remove("hidden");
+  $("recBtn").onclick = startRecording;      // the Stop handler from a previous session must not survive
+  $("recBtn").textContent = "⏺ Record";
   $("camBtn").classList.add("hidden");
   $("camFpsInfo").classList.remove("hidden");
   $("camFpsInfo").textContent = `camera is live at ${camFps} fps — recording at that rate. ` +
@@ -278,7 +316,7 @@ $("camBtn").onclick = async () => {
   cam.dataset.fps = camFps;
 };
 
-$("recBtn").onclick = () => {
+function startRecording() {
   const cam = $("camVideo");
   const fps = +cam.dataset.fps || 30;
   const chunks = [];
@@ -289,6 +327,8 @@ $("recBtn").onclick = () => {
     srcVideo.src = URL.createObjectURL(blob);
     videoName = "webcam-" + new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     poseCache = null;
+    clearWorkingPass();      // whatever was on screen belongs to the clip before this one
+    clearReviewMarks();
     srcVideo.classList.remove("hidden");
     camStream?.getTracks().forEach(t => t.stop());
     $("camWrap").classList.add("hidden");
@@ -301,9 +341,14 @@ $("recBtn").onclick = () => {
   rec.start();
   status("● Recording… perform the rep(s), then press Stop.");
   $("recBtn").textContent = "⏹ Stop recording";
-  const stopOnce = () => { if (rec.state === "recording") rec.stop(); };
-  $("recBtn").onclick = stopOnce;
-};
+  /* The button is a two-state control, so the next press must be wired to the NEXT
+     recorder, not this one. It used to be left pointing at stopOnce over an already
+     stopped recorder: record → stop → open the camera again → press Record, and the
+     press hit `rec.state !== "recording"` and did nothing, silently, for the rest of
+     the page's life. camBtn's click restores this handler for the same reason. */
+  $("recBtn").onclick = () => { if (rec.state === "recording") rec.stop(); };
+}
+$("recBtn").onclick = startRecording;
 
 /* =========================================================
    MODEL
@@ -2123,16 +2168,34 @@ function analyzeBurpee(samples, cfg) {
   const feat = takeoffTimes.find(x => x.valid) || takeoffTimes.at(-1) || null;
   const compliant = rows.filter(x => x.compliant);
   const med_ = a => { const v = a.filter(Number.isFinite); return v.length ? med(v) : null; };
-  const elbowMed = med_(rows.map(r => r.minElbow)), getUpMed = med_(rows.map(r => r.getUp));
-  const flightMed = med_(rows.map(r => r.tFlight));
+  /* ---- Athlete REP COUNTER (cfg.repsDeclared): the window EVERYTHING is graded in ----
+     Declared first, before the medians, because rules-0.9.5 widened what the declaration
+     covers. It used to move Chain Completion only, while the note beside the counter
+     promised the extra detections "did NOT count against the grade" — and that was false:
+     elbowMed / getUpMed / hMed / sagMed averaged EVERY row, so a declare-1 run with one
+     more jump in the background had that stranger's jump moving 65% of the composite.
+     "I did 3 burpees" now means: grade these three. Rows past the window stay listed in
+     the breakdown as evidence (and keep their ▶), they just no longer set the numbers.
+     The rep TEST ignores the counter entirely (its count is what happened in the window),
+     so cfg.repsDeclared arrives null there and the window is the whole clip. */
+  const declared = Number.isFinite(cfg.repsDeclared) && cfg.repsDeclared > 0 ? Math.floor(cfg.repsDeclared) : null;
+  const compDen = declared === null ? rows.length : Math.max(1, Math.min(declared, rows.length));
+  const gradedRows = declared === null ? rows : rows.slice(0, compDen);
+  const elbowMed = med_(gradedRows.map(r => r.minElbow)), getUpMed = med_(gradedRows.map(r => r.getUp));
+  const flightMed = med_(gradedRows.map(r => r.tFlight));
+  /* The cue text quotes a hang time beside a height, so the two must come from the SAME
+     set of flights. hMed already excludes flights the A/B agreement check refused; the
+     quoted milliseconds have to do the same, or one clip prints two answers (a 9 in jump
+     "timed from 500 ms" when the 500 ms came from the phantom flight). */
+  const flightMedOk = med_(gradedRows.map(r => r.agrees === false ? null : r.tFlight)) ?? flightMed;
   /* rules-0.9.4: the SCORE only sees flights the two independent height methods agree
      on. A flight whose hang time implies 9 in while the hips measurably rose 0 in is a
      camera artifact (zoom/pan/crop) — the report says so in words — and until this fix
      the score used that height anyway and could print a perfect 100 for it (exported
      report 12/8: Jump 100 beside "disagree — a camera problem"). Excluded flights stay
-     in flightMed and in every breakdown row: measured, displayed, just not believed. */
-  const hMed = med_(rows.map(r => r.fl && r.agrees === false ? null : r.h));
-  const sagMed = med_(rows.map(r => r.sag));
+     in the breakdown rows: measured, displayed, just not believed. */
+  const hMed = med_(gradedRows.map(r => r.fl && r.agrees === false ? null : r.h));
+  const sagMed = med_(gradedRows.map(r => r.sag));
   const done = compliant.length;
   /* The clip's position: the majority vote of the per-rep detections, then the
      user's filter wins over it (the same contract as the Push-Up tab's Position). */
@@ -2150,7 +2213,7 @@ function analyzeBurpee(samples, cfg) {
          composite into D/F territory on its own — the number a 4-attempt 0-complete
          clip gets is close to what the film deserves.
        · The ramps are steeper everywhere (see the table in burpee.test.mjs): a 100°
-         push-up scores 66, not 82; a 1.2 s floor→air scores 74, not 92; a 6 in jump
+         push-up scores 65, not 82; a 1.3 s get-up scores 74, not 92; a 6 in jump
          scores 38, not 58. A-territory now needs genuinely good burpees.
        rules-0.9.4 made good on that promise by fixing two calibration bugs that made
        the strictness fake in her real clips: the jump ramp read CENTIMETRES against an
@@ -2169,18 +2232,18 @@ function analyzeBurpee(samples, cfg) {
          scores 0, not 100;
        · declare MORE than the camera can see and the grade uses only the rows the
          video supports (the camera is not obligated to produce reps it never saw);
-       · extra detections beyond the declaration stay listed as evidence but do not
-         count against the grade;
+       · extra detections beyond the declaration stay listed as evidence and set NONE of
+         the medians — rules-0.9.5: this note has promised since v0.9.16 that they
+         “did NOT count against the grade” while the code averaged every row;
        · the declaration is stored in the session provenance, so the history panel
          flags any comparison between sessions with different declared counts. */
-  const declared = Number.isFinite(cfg.repsDeclared) && cfg.repsDeclared > 0 ? Math.floor(cfg.repsDeclared) : null;
-  const compDen = declared === null ? rows.length : Math.max(1, Math.min(declared, rows.length));
-  const compNum = declared === null ? done : rows.slice(0, compDen).filter(r => r.compliant).length;
+  const compNum = declared === null ? done : gradedRows.filter(r => r.compliant).length;
+  const extra = rows.length - gradedRows.length;
   const declaredNote = declared === null ? "" :
     declared > rows.length
       ? `You said ${declared} burpees; the camera could only see ${rows.length} — completion was graded on the ${rows.length} it could see, and the missing ${declared - rows.length} are claimed, not measured.`
       : declared < rows.length
-      ? `You said ${declared} burpee${declared === 1 ? "" : "s"} — completion was graded on your first ${declared} row${declared === 1 ? "" : "s"}; the ${rows.length - declared} extra detection${rows.length - declared === 1 ? "" : "s"} stay listed as evidence but did NOT count against the grade (press ▶ if you disagree with any row).`
+      ? `You said ${declared} burpee${declared === 1 ? "" : "s"} — every number below was measured on your first ${declared} row${declared === 1 ? "" : "s"}: completion, and the push-up depth, jump height, get-up and plank medians too (rules-0.9.5). The ${extra} extra detection${extra === 1 ? "" : "s"} stay listed as evidence with their ▶ buttons, and they set none of these numbers (press ▶ if you disagree with any row).`
       : `Completion graded against your declared count of ${declared} — one declared rep, one graded rep.`;
   const parts = [
     ["Push-up depth", elbowMed === null ? null : Math.round(ramp(elbowMed, [[70, 100], [85, 94], [95, 78], [105, 52], [120, 28]])), .20],
@@ -2285,13 +2348,13 @@ function analyzeBurpee(samples, cfg) {
     hipRise: feat ? feat.hipRise : null, hFromFlight: feat ? feat.hFromFlight : null };
   rep.ev = feat ? { takeoffT: feat.t0, landT: feat.landT, apexT: feat.apexT } : {};
   rep.thrCm = thrA * 100;   // the clearance line this mode timed flights against — stamped into the session record
-  rep.declared = declared;   // the athlete rep counter, as text — travels in the session record so a declared grade is never compared silently to a detected one
+  rep.declared = declared;   // on the REPORT object (console, window.JumpLab.report); the copy that actually travels into the session record and into history's comparison is prov.repsDeclared
   rep.noGrade = null;   // rules-0.9.3: incomplete chains are GRADED (low), not withheld — see the completion feedback below
   rep.noChain = noChain;   // kept as a flag so the report can still say it plainly
   rep.subNotes = subNotes;
   rep.perspective = [
     { tier: "info", txt: `Burpee chain: floor phase → push-up → feet recovered → jump. ${rows.length} chain${rows.length === 1 ? "" : "s"} found, ${done} met all five rules (push-up to ~90°, transition under ~2 s, real flight, ${variant === "knee" ? "knee→hip→shoulder line" : "plank line"}, no missing link). This is the one mode that REQUIRES a mixed clip — it grades the transitions, so do not cut between exercises here.` },
-    { tier: "info", txt: "Flight time is timed with the SAME sub-frame interpolated events as the Jump tab (one shared timer across modes) — the same jump run through either tab yields the same flight time. Transitions are measured floor-phase-end to takeoff — the clock that burpee scoring actually rewards." },
+    { tier: "info", txt: "Flight time is timed with the SAME sub-frame interpolated events as the Jump tab (one shared timer across modes) — the same jump run through either tab yields the same flight time. Transitions (the get-up) are timed from the BOTTOM of the push-up to the instant the feet leave the floor — that is the clock burpee scoring actually rewards." },
     ...(variant === "knee" ? [{ tier: "info", txt: "Knee variation: the floor phase is judged on the knee→hip→shoulder line and the arms move roughly 50–55% of bodyweight (standard ≈ 65%), so these chain counts don't compare directly against toes-back burpees. The jump half is graded exactly the same — the knee variation is a legitimate burpee, not a lesser one." }] : []),
     ...(cfg.variant && cfg.variant !== "auto" && cfg.variant !== measured && rows.some(r => r.variant) ? [{ tier: "info", txt: `You filtered for ${cfg.variant === "knee" ? "on-the-knees" : "standard (toes)"} push-ups, but the clip mostly shows the ${measured === "knee" ? "knee variation" : "standard position"} — every rep was still judged against the line its own floor phase actually used, so the flags stay honest.` }] : [])
   ];
@@ -2322,8 +2385,8 @@ function analyzeBurpee(samples, cfg) {
     add("bad", "Transition", "Measured: no plank/push-up position anywhere in this clip — the jumps have no floor phase in front of them. What that means: either the push-up happened out of shot or the camera lost the horizontal position. Do this: refilm from the side, whole body in frame, starting the video BEFORE you drop to the floor.", cueT.trans);
   else add("bad", "Transition", "Measured: floor work, then no feet-off-floor jump after it. What that means: that is a push-up, not a burpee — the jump is the second half of the rep. Do this: finish every rep by leaving the ground, even if the jump gets small as you fatigue.", cueT.trans);
   if (hMed !== null) {
-    if (hMed * 100 < 15) add("warn", "Jump", `Measured: about ${showIn(hMed * 100)} off the floor — roughly ${cmpIn(hMed * 100 / 2.54)}. The math: hang time sets the height, and you were off the ground for ${flightMed !== null ? (flightMed * 1000).toFixed(0) + " ms" : "barely any time"}. What that means: the legs are saved by the time the jump comes. Do this: land the feet outside the hands and reverse IMMEDIATELY — bounce, don't park — then jump tall through the hips.`, cueT.jump);
-    else add("good", "Jump", `Measured: about ${showIn(hMed * 100)} off the floor at the end of a burpee — roughly ${cmpIn(hMed * 100 / 2.54)} of air, timed from ${flightMed !== null ? (flightMed * 1000).toFixed(0) + " ms" : "the flight"} of hang time. What that means: real power when tired, which is exactly what a conditioning test rewards. Do this: keep finishing every rep with that jump, including the last one.`, cueT.jump);
+    if (hMed * 100 < 15) add("warn", "Jump", `Measured: about ${showIn(hMed * 100)} off the floor — roughly ${cmpIn(hMed * 100 / 2.54)}. The math: hang time sets the height, and you were off the ground for ${flightMedOk !== null ? (flightMedOk * 1000).toFixed(0) + " ms" : "barely any time"}. What that means: the legs are saved by the time the jump comes. Do this: land the feet outside the hands and reverse IMMEDIATELY — bounce, don't park — then jump tall through the hips.`, cueT.jump);
+    else add("good", "Jump", `Measured: about ${showIn(hMed * 100)} off the floor at the end of a burpee — roughly ${cmpIn(hMed * 100 / 2.54)} of air, timed from ${flightMedOk !== null ? (flightMedOk * 1000).toFixed(0) + " ms" : "the flight"} of hang time. What that means: real power when tired, which is exactly what a conditioning test rewards. Do this: keep finishing every rep with that jump, including the last one.`, cueT.jump);
   } else if (feat && feat.hipRise !== null)
     /* The chains' average height is empty (no compliant chain), but the film still has
        a jump in it and the graph shows it — say what was measured and why the score
@@ -2375,13 +2438,21 @@ function analyzeBurpee(samples, cfg) {
     });
     const dur = Math.max(1e-6, testSec > 0 ? capS : (clipEnd - t0T) * kT);
     const pace = counted.length / dur * 60;
+    /* A timed test only counts what the camera saw. If the frames stop before the clock
+       does, the reps that would have happened in the unwatched tail are not "not done" —
+       they are unobservable, and the count is a floor. The horizon is the LAST FRAME of
+       the pass, NOT the end of her last rep: standing up at 43 s of a 60 s test is a
+       finished test, not a truncated one. runAnalysis re-checks this against
+       samplesInfo.passTo (which auto-trim cannot shrink) and relaxes it there. Pace stays
+       on the protocol's window either way (that is the test); the gap is stated next to it. */
+    const shortBy = testSec > 0 ? Math.max(0, capS - Math.max(0, (samples.length ? samples[samples.length - 1].t : clipEnd) - t0T) * kT) : 0;
     const splits = counted.map(c => c.split).filter(Number.isFinite);
     const third = Math.max(1, Math.floor(splits.length / 3));
     const earlyMed = splits.length >= 2 ? med(splits.slice(0, third)) : null;
     const lateMed = splits.length >= 2 ? med(splits.slice(-third)) : null;
     const fatigue = earlyMed && lateMed && earlyMed > 0 ? (lateMed / earlyMed - 1) * 100 : null;
     const attemptedInWindow = rows.filter((r, i) => (startT[i] - t0T) * kT <= capS + 1e-9).length;
-    rep.test = { capLabel, dur, count: counted.length, attempted: attemptedInWindow, pace };
+    rep.test = { capLabel, dur, t0: t0T, count: counted.length, attempted: attemptedInWindow, pace, shortBy };
     rep.mode = `Burpee test — max reps (${capLabel})`;
     rep.score = counted.length;                       // the headline IS the count
     rep.noGrade = null;
@@ -2397,7 +2468,7 @@ function analyzeBurpee(samples, cfg) {
     rep.metrics.unshift(
       ["Reps completed (scored)", String(counted.length),
         `${capLabel === "all-out" ? "whole clip" : capLabel + " window"}, clock started at your first burpee · ${counted.length} of ${attemptedInWindow} chains in the window were complete`],
-      ["Pace", `${pace.toFixed(1)} reps/min`, `${dur.toFixed(0)} s of work timed`],
+      ["Pace", `${pace.toFixed(1)} reps/min`, `${dur.toFixed(0)} s of work timed${shortBy > 0.5 ? ` · ⚠ the video ends ${shortBy.toFixed(1)} s BEFORE the ${capLabel} mark — the count is a FLOOR, not the result: re-record with the camera running past the buzzer` : ""}`],
       splits.length
         ? ["Rep splits (fastest / slowest)", `${Math.min(...splits).toFixed(1)} s / ${Math.max(...splits).toFixed(1)} s`,
           fatigue === null ? "" : `last third ${fatigue >= 0 ? `${fatigue.toFixed(0)}% slower` : `${Math.abs(fatigue).toFixed(0)}% faster`} than the first third — ${fatigue > 20 ? "that is the fatigue curve this test exists to catch" : "pacing held up well"}`]
@@ -2740,7 +2811,7 @@ function analyzePushUp(samples, cfg) {
      rather than guessed, and its weight goes back into the total. */
   const depthScore = armReadable
     ? m_(geom.map(g => g.elbow), [[80, 100], [92, 97], [105, 88], [115, 62], [130, 34], [150, 12]])
-    : ramp(med(geom.map(g => g.dropBody).filter(Number.isFinite)), [[0.30, 100], [0.24, 92], [0.16, 72], [0.10, 42], [0.05, 18]]);
+    : ramp(med(geom.map(g => g.dropBody).filter(Number.isFinite)), [[0.05, 18], [0.10, 42], [0.16, 72], [0.24, 92], [0.30, 100]]);
   const lineScore = ramp(worstLine, [[0.15, 100], [0.5, 86], [0.85, 62], [1.0, 42], [1.35, 16]]);
   const smoothScore = Math.round((ramp(med(geom.map(g => g.hipWobble)), [[0.02, 100], [0.05, 82], [0.10, 58], [0.18, 32]]) +
                                   ramp(med(geom.map(g => g.shWobble)), [[0.004, 100], [0.012, 84], [0.03, 58], [0.06, 32]]) +
@@ -3073,14 +3144,14 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.9.4";
+const RULES_VERSION = "rules-0.9.5";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,
    so it cannot go stale again. */
 {
   const buildLine = document.querySelector("footer .build");
-  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} · height methods A/B + agreement check · athlete-confirmed takeoff/landing · cue→frame evidence · local history + CSV record · raw trial export · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂`;
+  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} (declared rep count scopes EVERY sub-score; unreadable-arm depth fallback reads deeper-is-better; ½ and ¼-speed files convert per their labels) · height methods A/B + agreement check · athlete-confirmed takeoff/landing, per-mark ✕ reset · rep tests report a rep COUNT, never a /100 grade · local history + CSV record · raw trial export · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂`;
 }
 
 /* A deliberately COARSE device/browser tag. The verification plan asks for the same
@@ -3202,7 +3273,10 @@ function saveSession(rep) {
        what matters is WHICH component moved and by how much. Without this the
        evidence is thrown away and the disagreement can never be diagnosed. */
     subs: rep.subs,
-    reps: Array.isArray(rep.reps) ? rep.reps.length : null,
+    /* On a rep test the number worth keeping is the one the headline printed — counted
+       reps — not the chains the detector attempted, which includes reps that began
+       after the clock. Everywhere else the array length IS the rep count. */
+    reps: rep.test ? rep.test.count : (Array.isArray(rep.reps) ? rep.reps.length : null),
     /* Event frames travel with the record (workbook verification plan): the takeoff,
        landing and apex clip-seconds are what the height was timed between, so a rater
        can be pointed at the exact frames without the app being open. */
@@ -3259,7 +3333,10 @@ function subDiff(a, b) {
   const rows = [];
   for (const k of new Set([...Object.keys(a.subs), ...Object.keys(b.subs)])) {
     const va = a.subs[k], vb = b.subs[k];
-    if (va === undefined || vb === undefined) { rows.push(`<span class="subd">${k}: ${vb ?? "—"} → ${va ?? "—"} (component differs — view or protocol changed)</span>`); continue; }
+    if (va === undefined || vb === undefined) { rows.push(`<span class="subd">${k}: ${vb ?? "—"} → ${va ?? "—"} (component differs — view, protocol or rule set changed)</span>`); continue; }
+    /* One side NOT MEASURING is a result, not a quantity: subtracting a null invents a
+       collapse (the agreement gate or an occlusion sets a component to n/a, not to 0). */
+    if (va == null || vb == null) { rows.push(`<span class="subd">${k}: ${vb ?? "not measured"} → ${va ?? "not measured"} (${va == null ? "this clip could not measure it" : "the older clip could not measure it"})</span>`); continue; }
     const dd = va - vb;
     if (dd) rows.push(`<span class="subd ${dd > 0 ? "up" : "down"}">${k}: ${vb} → ${va} (${dd > 0 ? "+" : ""}${dd})</span>`);
   }
@@ -3336,6 +3413,10 @@ function failuresCsv(f) {
   ];
   return "\ufeff" + meta.map(m => cell(m)).join("\r\n") + "\r\n" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");
 }
+/* The ledger's rows carry the clip's file name, which somebody typed. Everywhere else
+   user text reaches the page through textContent; this is the one innerHTML site that
+   needs escaping. */
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function renderFailures() {
   const box = $("failList");
   if (!box) return;
@@ -3350,7 +3431,7 @@ function renderFailures() {
     `<p class="note" style="margin:6px 0">${f.length} recent attempt${f.length > 1 ? "s" : ""} ran but earned no result — ${Math.round(f.length / Math.max(1, nSessions + f.length) * 100)}% of recorded attempts on this device. A failed trial is data, not a zero; the causes below name where the pipeline gave up.</p>` +
     top.map(([c, n]) => `<div class="histrow"><span class="hsetup">⨯ ${c}</span><b>×${n}</b></div>`).join("") +
     `<p class="note" style="margin:6px 0">Most recent:</p>` +
-    last.map(x => `<div class="histrow"><span class="hdate">${x.date}</span><span class="hsetup">${x.mode ?? "?"} · ${x.file ?? "clip"} — ${x.detail}</span></div>`).join("");
+    last.map(x => `<div class="histrow"><span class="hdate">${esc(x.date)}</span><span class="hsetup">${esc(x.mode ?? "?")} · ${esc(x.file ?? "clip")} — ${esc(x.detail)}</span></div>`).join("");
 }
 $("failCsvBtn").onclick = () => {
   const f = loadFailures();
@@ -3400,7 +3481,7 @@ $("trialBtn").onclick = () => {
        used — if auto-trim cut the clip, samplesInfo.trim says where. */
     frames: samples.map(s => ({
       t: round(s.t),
-      pts: s.pts.map(p => ({ x: round(p.x, 1), y: round(p.y, 1), v: round(p.visibility ?? 1, 2) })),
+      pts: s.pts.map(p => ({ x: round(p.x, 1), y: round(p.y, 1), v: round(p.v ?? 1, 2) })),
       world: s.world ? s.world.map(p => ({ x: round(p.x, 4), y: round(p.y, 4), z: round(p.z, 4) })) : null,
     })),
   }, (k, v) => (typeof v === "function" ? undefined : v));
@@ -4296,7 +4377,8 @@ function renderReport(rep) {
       ? `${rep.mode} · ${rep.test.count} of ${rep.test.attempted} chains counted · ${rep.test.pace.toFixed(1)} reps/min`
       : `${rep.mode} · ${gradeFor(rep.score)}`;
     $("scoreSummary").textContent = rep.test
-      ? `Big number = completed burpees (push-up AND jump detected) that started inside the ${rep.test.capLabel} window — the clock starts at your first rep, not at video start. Form flags stay on the breakdown rows as warnings; only a MISSING LINK (no push-up or no jump) takes a rep out of the count. Re-test this same length to build the reps-over-time trend in the history panel below.`
+      ? `Big number = completed burpees (push-up AND jump detected) that started inside the ${rep.test.capLabel} window — the clock starts at your first rep, not at video start. Form flags stay on the breakdown rows as warnings; only a MISSING LINK (no push-up or no jump) takes a rep out of the count. Re-test this same length to build the reps-over-time trend in the history panel below.` +
+       (rep.test.shortBy > 0.5 ? ` ⚠ This recording stops ${rep.test.shortBy.toFixed(1)} s BEFORE the ${rep.test.capLabel} mark — nothing after the last frame could be counted, so ${rep.test.count} is a FLOOR, not your result. Record with the camera running past the buzzer.` : "")
       : `Composite biomechanics score for the reps in this clip (quality-weighted, not rep count).`;
     /* A clean tripod jump that validated on its own never gets the manual-mark panel
        (it is clutter when the detector is right) — but "the detector is right" is not
@@ -4316,6 +4398,63 @@ function renderReport(rep) {
       };
     }
   }
+  /* Baseline comparison FIRST, because the result of it is part of the answer:
+     this block pushes a card into rep.feedback and rep.perspective, and it used to run
+     AFTER those two panels were rendered — so the baseline appeared in the .txt report
+     and the PDF but never on the screen it was written for. An athlete's OWN previous
+     attempts are the default yardstick; population scales are context, not the verdict.
+     Sessions are compared only when the setup that changes the ruler matches, and only
+     metrics BOTH clips measured are diffed — the rest is left out by statement, never
+     guessed. */
+  try {
+    if (rep.score != null) {
+      const prov0 = currentProv(rep);
+      const prior = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) &&
+        provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0).slice(-5);
+      if (!prior.length) {
+        /* No comparable session is a result too, and it needs a reason: sessions saved
+           before the rule set carried a version stamp count as UNKNOWN rules, not as
+           today's, and pretending otherwise is how a rule change gets read as fatigue. */
+        const dropped = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) && provDiffs(x.prov, prov0).length);
+        if (dropped.length) {
+          /* provDiffs prints `second argument → first`, so pass the OLD session last to
+             read it as then → now — the same order the history rows use. */
+          const why = provDiffs(prov0, dropped[0].prov);
+          rep.feedback.unshift({ level: "info", area: "Baseline paused", t: null,
+            tip: `${dropped.length} earlier session${dropped.length > 1 ? "s of" : " of"} this test are stored, but not under this exact setup (${why.slice(0, 3).join(" · ")}). Sessions saved before the scoring rule set carried a version stamp count as unknown rules rather than today's, so the app will not subtract them as if the ruler had never changed — no baseline is quoted this time. From this session on, the stamp is stored and comparisons resume; the older rows stay in the history, labeled.` });
+        }
+      }
+      if (prior.length) {
+        const base = prior.reduce((a, x) => a + x.score, 0) / prior.length;
+        const d = rep.score - base;
+        /* What counts as a change? The workbook's acceptance check is that change labels
+           reflect MEASURED repeatability, so the athlete's own repeat-day spread of this
+           same test in this same setup sets the threshold: typical error is the SD of
+           those scores and a change must clear 1.96·√2·TE to be 95% likely real. Until
+           three separate days are stored, the 4-point default stays in force — and the
+           card says out loud that the number is the app's assumption, not a measurement. */
+        const rb = repeatability(loadSessions(), rep.mode, prov0, rep.score);
+        const noise = rb?.sdc95 ? Math.max(2, Math.round(rb.sdc95)) : 4;
+        const movers = [];
+        for (const k of Object.keys(rep.subs)) {
+          const vals = prior.map(x => x.subs ? x.subs[k] : null).filter(Number.isFinite);
+          if (!vals.length || rep.subs[k] == null) continue;
+          const diff = rep.subs[k] - vals.reduce((a, v) => a + v, 0) / vals.length;
+          if (Math.abs(diff) >= noise) movers.push([k, diff]);
+        }
+        movers.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+        const mv = movers.slice(0, 3).map(([k, v]) => `${k} ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(0)}`).join(" · ");
+        rep.baseline = { n: prior.length, score: base, delta: d };
+        rep.feedback.unshift({ level: Math.abs(d) < noise ? "info" : d > 0 ? "good" : "warn", area: "Your baseline", t: null,
+          tip: `Your own baseline on this test (${prior.length} prior session${prior.length > 1 ? "s" : ""} stored on this device, same setup): composite ${base.toFixed(0)}; this attempt ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). ${mv ? "Biggest measured changes: " + mv + "." : "No sub-score moved by " + noise + "+ points — this attempt matches your baseline within the noise measured from your own repeats."} Only sub-scores BOTH the baseline clips and this clip measured are compared; anything the older clips could not measure is left out instead of guessed. ${rb?.te
+            ? `Repeatability measured from you: ${rb.n} graded attempts on ${rb.days} different days, typical error ${rb.te.toFixed(1)} points, so a change has to clear about ${noise} to be worth believing.`
+            : `Only ${rb?.days ?? 1} day of repeats is stored, so the ±${noise} noise floor applied here is the app's default assumption rather than your measurement — two more sessions on different days and this card sizes the noise from your own data.`}` });
+        if (Array.isArray(rep.perspective)) rep.perspective.unshift({ tier: "level",
+          txt: `Against YOUR OWN previous attempts of this test (baseline ${base.toFixed(0)} from ${prior.length} stored session${prior.length > 1 ? "s" : ""} in the same setup): this attempt scores ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). That self-comparison is the default yardstick; the population figures below are context only.` });
+      }
+    }
+  } catch { /* history is optional, the analysis is not */ }
+
 
   /* A sub-score can be null — "not measured" is a result, and it is shown as one rather
      than as a zero-length bar that reads like a catastrophic score. */
@@ -4410,59 +4549,6 @@ function renderReport(rep) {
   }).join("");
   $("feedback").querySelectorAll(".seekbtn").forEach(b => b.onclick = () => seekTo(+b.dataset.t));
 
-  /* Baseline comparison — an athlete's OWN previous attempts of this exact
-     test are the default yardstick; population scales are context, not the
-     verdict. Sessions are compared only when the setup that changes the ruler
-     matches, and only metrics BOTH clips measured are diffed — the rest is
-     left out by statement, never guessed. */
-  try {
-    if (rep.score != null) {
-      const prov0 = currentProv(rep);
-      const prior = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) &&
-        provDiffs(x.prov, prov0).filter(d => !/^app version: /.test(d)).length === 0).slice(-5);
-      if (!prior.length) {
-        /* No comparable session is a result too, and it needs a reason: sessions saved
-           before the rule set carried a version stamp count as UNKNOWN rules, not as
-           today's, and pretending otherwise is how a rule change gets read as fatigue. */
-        const dropped = loadSessions().filter(x => x.mode === rep.mode && Number.isFinite(x.score) && provDiffs(x.prov, prov0).length);
-        if (dropped.length) {
-          /* provDiffs prints `second argument → first`, so pass the OLD session last to
-             read it as then → now — the same order the history rows use. */
-          const why = provDiffs(prov0, dropped[0].prov);
-          rep.feedback.unshift({ level: "info", area: "Baseline paused", t: null,
-            tip: `${dropped.length} earlier session${dropped.length > 1 ? "s of" : " of"} this test are stored, but not under this exact setup (${why.slice(0, 3).join(" · ")}). Sessions saved before the scoring rule set carried a version stamp count as unknown rules rather than today's, so the app will not subtract them as if the ruler had never changed — no baseline is quoted this time. From this session on, the stamp is stored and comparisons resume; the older rows stay in the history, labeled.` });
-        }
-      }
-      if (prior.length) {
-        const base = prior.reduce((a, x) => a + x.score, 0) / prior.length;
-        const d = rep.score - base;
-        /* What counts as a change? The workbook's acceptance check is that change labels
-           reflect MEASURED repeatability, so the athlete's own repeat-day spread of this
-           same test in this same setup sets the threshold: typical error is the SD of
-           those scores and a change must clear 1.96·√2·TE to be 95% likely real. Until
-           three separate days are stored, the 4-point default stays in force — and the
-           card says out loud that the number is the app's assumption, not a measurement. */
-        const rb = repeatability(loadSessions(), rep.mode, prov0, rep.score);
-        const noise = rb?.sdc95 ? Math.max(2, Math.round(rb.sdc95)) : 4;
-        const movers = [];
-        for (const k of Object.keys(rep.subs)) {
-          const vals = prior.map(x => x.subs ? x.subs[k] : null).filter(Number.isFinite);
-          if (!vals.length || rep.subs[k] == null) continue;
-          const diff = rep.subs[k] - vals.reduce((a, v) => a + v, 0) / vals.length;
-          if (Math.abs(diff) >= noise) movers.push([k, diff]);
-        }
-        movers.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
-        const mv = movers.slice(0, 3).map(([k, v]) => `${k} ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(0)}`).join(" · ");
-        rep.baseline = { n: prior.length, score: base, delta: d };
-        rep.feedback.unshift({ level: Math.abs(d) < noise ? "info" : d > 0 ? "good" : "warn", area: "Your baseline", t: null,
-          tip: `Your own baseline on this test (${prior.length} prior session${prior.length > 1 ? "s" : ""} stored on this device, same setup): composite ${base.toFixed(0)}; this attempt ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). ${mv ? "Biggest measured changes: " + mv + "." : "No sub-score moved by " + noise + "+ points — this attempt matches your baseline within the noise measured from your own repeats."} Only sub-scores BOTH the baseline clips and this clip measured are compared; anything the older clips could not measure is left out instead of guessed. ${rb?.te
-            ? `Repeatability measured from you: ${rb.n} graded attempts on ${rb.days} different days, typical error ${rb.te.toFixed(1)} points, so a change has to clear about ${noise} to be worth believing.`
-            : `Only ${rb?.days ?? 1} day of repeats is stored, so the ±${noise} noise floor applied here is the app's default assumption rather than your measurement — two more sessions on different days and this card sizes the noise from your own data.`}` });
-        if (Array.isArray(rep.perspective)) rep.perspective.unshift({ tier: "level",
-          txt: `Against YOUR OWN previous attempts of this test (baseline ${base.toFixed(0)} from ${prior.length} stored session${prior.length > 1 ? "s" : ""} in the same setup): this attempt scores ${rep.score} (${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)}). That self-comparison is the default yardstick; the population figures below are context only.` });
-      }
-    }
-  } catch { /* history is optional, the analysis is not */ }
   saveSession(rep);   // EVERY attempt is stored, graded or not: an ungraded one carries a blank score plus its reason, never a 0
   renderHistory(rep);
 
@@ -4691,7 +4777,24 @@ $("clipBtn").onclick = async () => {
        A withheld grade is never burned in as a red zero: the card only
        exists when there is a grade, and the honest headline is already
        printed in the mode banner above. */
-    if (lastReport.score != null) {
+    if (lastReport.test) {
+      /* No grade to burn into the video: the answer is a COUNT. gradeFor() would read
+         "14 reps" as 14 out of 100 and stamp the letter that number earns — an F on a
+         conditioning test whose only question was how many she could finish. */
+      const uc = Math.min(W, H) / 420;
+      const cw2 = Math.min(W * 0.58, 210 * uc), cx = W - cw2 - 8 * uc;
+      const cy = 34 * sc + 8 * uc, chh = 80 * uc;
+      ec.fillStyle = "rgba(37,99,235,.88)";
+      ec.beginPath();
+      if (ec.roundRect) ec.roundRect(cx, cy, cw2, chh, 14 * uc); else ec.rect(cx, cy, cw2, chh);
+      ec.fill();
+      ec.fillStyle = "#fff"; ec.textAlign = "right";
+      ec.font = `800 ${46 * uc}px system-ui`;
+      ec.fillText(String(lastReport.test.count), cx + cw2 - 12 * uc, cy + 32 * uc);
+      ec.font = `600 ${12.5 * uc}px system-ui`;
+      ec.fillText(`${lastReport.test.count} REPS · ${lastReport.test.capLabel.toUpperCase()} WINDOW · A COUNT, NOT A GRADE`, cx + cw2 - 12 * uc, cy + 62 * uc, cw2 - 26 * uc);
+      ec.textAlign = "left";
+    } else if (lastReport.score != null) {
       const uc = Math.min(W, H) / 420;                       // card scale from the frame's short side
       const grade = gradeFor(lastReport.score);
       const gLetter = (grade.trim()[0] || "?").toUpperCase();
@@ -4853,7 +4956,7 @@ $("exportBtn").onclick = () => {
     lastCfg ? `Athlete: ${showLb(lastCfg.bodyweightKg)} BW + ${showLb(lastCfg.loadKg)} load · ${showFtIn(lastCfg.heightCm)} tall · ${lastCfg.level} · ${lastCfg.sport}` : "",
     samplesInfo ? `Sampling: ${samplesInfo.frames} poses @ ~${samplesInfo.effective} fps (source ${samplesInfo.source || "unknown"} fps)` +
       (samplesInfo.trim ? ` · window ${samplesInfo.trim.from.toFixed(2)}-${samplesInfo.trim.to.toFixed(2)} s (${samplesInfo.trim.trimmed.toFixed(1)} s dead time cut, ${samplesInfo.trim.how})` : "") : "",
-    `Score: ${r.score}/100`, "",
+    headlineLine(r), "",
     "SUB-SCORES", ...Object.entries(r.subs).map(([k, v]) => `  ${k}: ${v == null ? `not measured here${r.subNotes?.[k] ? " — " + r.subNotes[k] : ""} (weight folded into the rest)` : v}`), "",
     "METRICS", ...r.metrics.map(([k, v, n]) => `  ${k}: ${v} ${n ? "(" + n + ")" : ""}`), "",
     "PERSPECTIVE", ...r.perspective.map(p => "  • " + p.txt), "",
@@ -4870,6 +4973,17 @@ $("exportBtn").onclick = () => {
    itself never waits on it. The document is rebuilt from lastReport,
    the same object the page renders, so PDF and screen always agree.
 ========================================================= */
+/* The headline a report leads with. On a rep test it is a COUNT of completed burpees in
+   a window; everywhere else it is a 0-100 quality grade, and it can be withheld. The
+   screen says which in words (renderReport's headline block); until now the exports did
+   not — they ran the count through gradeFor(), so 14 burpees printed "14/100" with the
+   letter that score earns, and a withheld grade printed "null/100". Every text surface
+   goes through here so the three of them cannot drift apart again. */
+const headlineLine = r => r.test
+  ? `Result: ${r.test.count} completed reps in the ${r.test.capLabel} window — a COUNT, not a /100 grade (pace ${r.test.pace.toFixed(1)} reps/min${r.test.shortBy > 0.5 ? `; the video ends ${r.test.shortBy.toFixed(1)} s before the mark, so this count is a floor` : ""})`
+  : r.score == null
+  ? `Score: none — ${/Jump/.test(r.mode || "") ? "jump height unavailable, review takeoff and landing" : (r.noGrade || "measurement unavailable")}`
+  : `Score: ${r.score}/100 · ${gradeFor(r.score)}`;
 const gradeFor = score =>
   score >= 90 ? "S — Elite mechanics" : score >= 80 ? "A — Excellent" :
   score >= 70 ? "B — Good, fine-tune below" : score >= 55 ? "C — Fair, fix priority items" : "D — Rebuild the pattern";
@@ -5036,7 +5150,16 @@ $("pdfBtn").onclick = async () => {
     y += 3; need(30);
     setFill([241, 245, 249]); doc.roundedRect(M, y, W - 2 * M, 26, 3, 3, "F");
     setText(ink); doc.setFont("helvetica", "bold"); doc.setFontSize(30);
-    if (r.score == null) {
+    if (r.test) {
+      /* A rep test has no quality grade to print. The count IS the result, the word
+         "score" is taken out of it on purpose, and a truncated clip is named here too —
+         a paper copy is exactly where a floor gets read as a result. */
+      doc.text(String(r.test.count), M + 6, y + 17.5);
+      doc.setFontSize(12);
+      doc.text(pdfSafe(`${r.test.capLabel} rep test · ${r.test.count} of ${r.test.attempted} complete chains counted · ${r.test.pace.toFixed(1)} reps/min`), 46, y + 11.5);
+      doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); setText(sub);
+      doc.text(wrap("This headline is a REPS COUNT, not a 0-100 quality grade: a rep counts when it has both links (floor phase and a feet-off-floor jump) and starts before the clock ends, so there is no letter grade and no pass mark attached to it." + (r.test.shortBy > 0.5 ? ` ⚠ The video ends ${r.test.shortBy.toFixed(1)} s BEFORE the ${r.test.capLabel} mark — nothing after the last frame could be counted, so this count is a FLOOR. Re-record with the camera running past the buzzer.` : ""), W - 2 * M - 36), 46, y + 17);
+    } else if (r.score == null) {
       doc.text("—", M + 6, y + 17.5);
       doc.setFontSize(11);
       doc.text(pdfSafe(/Jump/.test(r.mode || "") ? "no grade — jump height unavailable"
@@ -5364,16 +5487,20 @@ function frameStep(dt) {
 function frameEcho() { const e = $("frameEcho"); if (e) e.textContent = srcVideo.currentTime.toFixed(3) + " s"; }
 $("stepBackBtn").onclick = () => frameStep(-1);
 $("stepFwdBtn").onclick = () => frameStep(1);
-$("markPlantBtn").onclick = () => setMark("plantT", srcVideo.currentTime);
-$("markTakeBtn").onclick = () => setMark("takeoffT", srcVideo.currentTime);
-$("markLandBtn").onclick = () => setMark("landT", srcVideo.currentTime);
+/* Every mark reads the playhead, so the playhead stops first: while the clip is
+   playing, currentTime keeps moving between the frame she looked at and the
+   timestamp setMark stores. frameStep() already pauses for the same reason. */
+const markAt = key => { srcVideo.pause(); setMark(key, srcVideo.currentTime); };
+$("markPlantBtn").onclick = () => markAt("plantT");
+$("markTakeBtn").onclick = () => markAt("takeoffT");
+$("markLandBtn").onclick = () => markAt("landT");
 $("clearMarksBtn").onclick = () => clearReviewMarks(true);
 $("clearTakeBtn").onclick = () => clearMark("takeoffT");
 $("clearLandBtn").onclick = () => clearMark("landT");
 $("clearPlantBtn").onclick = () => clearMark("plantT");
 srcVideo.addEventListener("seeked", frameEcho);
 
-$("analyzeBtn").onclick = async () => {
+async function runAnalysis() {
   if (running) return;              // two passes interleaving random seeks wreck both
   running = true;
   cancelRequested = false;
@@ -5382,9 +5509,21 @@ $("analyzeBtn").onclick = async () => {
   $("cancelBtn").classList.remove("hidden");
   try {
     $("results").classList.add("hidden");
+    /* Bodyweight is an INPUT to the measurement, not a preference: it scales the load
+       penalty and the load-scaled height target, and it is stored in the session's
+       provenance. The old expression (value || 165) could not tell a typed-in 165 from
+       an erased box, so an emptied field scored the clip against a weight she
+       never entered and then reported that weight as if she had. Blank stops the run —
+       and it stops it BEFORE the pose model downloads, because a blocked run should not
+       cost 10 MB of bandwidth first. */
+    const bwRaw = String($("bodyweightLb").value ?? "").trim();
+    if (bwRaw === "" || !Number.isFinite(+bwRaw) || +bwRaw <= 0) {
+      status("Bodyweight is blank or not a number. It is an input to the measurement (load penalty, load-scaled target), not a preference — type it in, or press Reset for the 165 lb default. Nothing was measured.", true);
+      return;
+    }
     status("Analyzing…");
     await ensureModel();
-    const lb = +$("bodyweightLb").value || 165;
+    const lb = +bwRaw;
     const loadLb = +$("loadLb").value || 0;
     const cfg = lastCfg = {
       bodyweightKg: lbToKg(lb),
@@ -5395,9 +5534,22 @@ $("analyzeBtn").onclick = async () => {
       view: $("view").value,
       variant: (activeTab === "burpee" ? $("burpeeVariant").value : $("pushupVariant").value) || "auto",   // push-up position filter (Push-Up and Burpee tabs)
       testSec: activeTab === "burpee" ? (Number($("burpeeTask").value) || 0) : 0,   // burpee rep test: 0 = form grading, >0 = timed test, -1 = all-out whole clip
-      repsDeclared: activeTab === "burpee" ? (parseInt($("burpeeReps").value, 10) || null) : null,   // athlete rep counter: chain completion graded against the declared count
+      /* The athlete rep counter, FORM mode only. A timed rep test reports a COUNT of
+         what happened inside its window, so the declaration must not reach it — it
+         would quietly shorten the window the count is measured in. Positive integers
+         only; anything else stays null = "not declared", graded on what was detected.
+         The declaration also rides in provenance, so a declared grade is never
+         compared silently against a detected one. */
+      repsDeclared: activeTab === "burpee" && !(Number($("burpeeTask").value) || 0)
+        ? (Number.isFinite(+$("burpeeReps").value) && +$("burpeeReps").value > 0 ? Math.floor(+$("burpeeReps").value) : null) : null,
       squatProtocol: $("squatProtocol").value || "normal",   // squat protocol filter
-      timeScale: 1 / (+($("clipSpeed").value) || 1),   // real seconds per file second
+      /* A slow-motion FILE is time-stretched — 240 fps shot written into a 120 fps
+         file plays at ½ speed — so one of its file seconds is worth only 0.5 REAL
+         seconds. The analyzers read timeScale as exactly that ratio (tFlight = file
+         seconds × kT), which is the selector's own value. Dividing by it inverted the
+         correction: a ¼-speed clip got kT = 4 instead of 0.25, flight time came out
+         16× long, and jump height, which goes as t², 256× too tall. */
+      timeScale: +($("clipSpeed").value) || 1,   // real seconds per file second
       manual: reviewMarks.takeoffT != null && reviewMarks.landT != null
         ? { plantT: reviewMarks.plantT, takeoffT: reviewMarks.takeoffT, landT: reviewMarks.landT } : null   // Review-panel confirmed frames
     };
@@ -5413,7 +5565,11 @@ $("analyzeBtn").onclick = async () => {
       setProgress(1, "Reusing the pose data already tracked for this clip — same frames, same numbers. Tick \u21bb Re-track pose to landmark the video again from scratch.");
     } else {
       samples = await sampleVideo(+$("fpsSel").value, aMode, $("trimChk").checked);
-      poseCache = { key: sampKey, samples, info: samplesInfo };
+      /* ONLY a pass that produced something is cacheable. The cancelled pass hands back
+         the empty list it bails out with, and storing THAT under the clip's key made
+         the next press read the cache, find nothing, and print a false verdict about
+         footage that had already been tracked. */
+      if (samples.length && !cancelRequested) poseCache = { key: sampKey, samples, info: samplesInfo };
     }
     if (!samples.length) {
       /* A .MOV, an undecodable track, or a browser with no QuickTime support —
@@ -5437,6 +5593,16 @@ $("analyzeBtn").onclick = async () => {
       : aMode === "squat" ? analyzeSquat(samples, cfg)
       : aMode === "burpee" ? analyzeBurpee(samples, cfg)
       : analyzeJump(samples, { ...cfg, view: cfg.view });
+    if (lastReport.test) {
+      /* The analyzer can only see the frames it was handed; the sampler knows how far the
+         camera actually watched. passTo is the last second the landmarking pass reached,
+         measured BEFORE auto-trim cut the dead tail, so a clip recorded to the buzzer
+         cannot be accused of stopping early because its last 15 s were quiet. This can
+         only relax the analyzer's floor, never create one. */
+      const kTt = cfg.timeScale || 1;
+      const watchedTo = Math.max(samplesInfo.passTo ?? 0, samples.length ? samples[samples.length - 1].t : 0);
+      lastReport.test.shortBy = Math.max(0, lastReport.test.dur - Math.max(0, (watchedTo - lastReport.test.t0) * kTt));
+    }
     lastReport.tab = aMode;   // which tab made this report — the tab switcher only shows a report on its own tab
     lastReport.gate = gate;
     {
@@ -5459,6 +5625,9 @@ $("analyzeBtn").onclick = async () => {
       (samplesInfo.budgetHit ? ` ⚠ PARTIAL RESULT: the time budget ran out, so these numbers come only from the frames it reached.` : "") +
       (samplesInfo.truncated > 0.5 ? ` ⚠ Only the first ${MAX_CLIP} s of this ${Math.round(samplesInfo.truncated + MAX_CLIP)} s clip was sampled — re-cut the file around the rep to analyze the rest.` : "") +
       " Scrub the video to see the tracked skeleton overlay.");
+    /* The clip decoded, so any 🔁 Convert offer from an earlier failure is stale, and a
+       stale one invites re-converting a clip that is already analyzed. */
+    $("convertBtn").classList.add("hidden");
     if (samplesInfo.trim) { srcVideo.currentTime = samplesInfo.trim.from; srcVideo.play().catch(() => {}); }
     else srcVideo.play().catch(() => {});
   } catch (e) {
@@ -5481,8 +5650,17 @@ $("analyzeBtn").onclick = async () => {
     cancelRequested = false;
     $("analyzeBtn").disabled = !srcVideo.src;
     $("cancelBtn").classList.add("hidden");
+    /* setProgress hides the bar when it reaches 1, and a run that ends early never
+       gets there: a cancelled or blocked run used to leave a half-full progress bar
+       under its own error message, reading as "still working". */
+    $("progressWrap").classList.add("hidden");
   }
-};
+}
+
+/* The click handler stores the run's promise: fileInput.onchange waits for it rather
+   than replacing srcVideo.src while the sampler is mid-seek on the OLD clip, which
+   produced stalled decodes and sample timestamps taken from two videos at once. */
+$("analyzeBtn").onclick = () => { runPromise = runAnalysis(); };
 
 initHeightSelects();
 try { renderFailures(); } catch { /* ledger panel not shown yet — it renders on the next result anyway */ }

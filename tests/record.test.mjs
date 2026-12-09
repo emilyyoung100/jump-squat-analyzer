@@ -172,5 +172,43 @@ check("the footer version is generated from APP_VERSION and no stale v0.x label 
 check("the index cache-busters match the version being shipped",
   (html.match(/\?v=(\d+\.\d+\.\d+)/g) || []).every(t => t === `?v=${src.match(/APP_VERSION = "(\d+\.\d+\.\d+)/)[1]}`));
 
+
+/* ---- 7 · THE HEADLINE AN EXPORT LEADS WITH · the rep test's answer is a COUNT ----
+   The screen says so in words; the export paths did not. A 14-rep test printed
+   "Score: 14/100" in the .txt, the PDF stamped gradeFor(14) beside the number, and the
+   burned-in clip card painted 14 red with the letter that count earns — an F on a
+   conditioning test whose only question was how many she could finish. A withheld grade
+   printed "null/100". Lifted by SLICE, not by grab(): the arrow's body is a conditional
+   of templates with no braces for the brace counter to balance on. */
+const headlineLine = new Function("gradeFor",
+  src.slice(src.indexOf("const headlineLine = r =>"), src.indexOf("const gradeFor = score =>"))
+  + "\nreturn headlineLine;")(score => "T — Test label");
+const TESTREP = { mode: "Burpee test — max reps (60 s)", score: 14, noGrade: null,
+  test: { capLabel: "60 s", dur: 60, count: 14, attempted: 17, pace: 14.0, shortBy: 0 } };
+check("the rep test's .txt headline is a COUNT — never 14/100, never a letter",
+  (() => { const l = headlineLine(TESTREP);
+    return /14 completed reps in the 60 s window/.test(l)
+      && !/\d+\/100/.test(l) && !/T — Test label/.test(l); })(),
+  headlineLine(TESTREP));
+check("a rep test the file cut short is reported as a FLOOR, in the export too",
+  (() => { const l = headlineLine({ ...TESTREP, test: { ...TESTREP.test, shortBy: 4.2 } });
+    return /ends 4\.2 s before the mark/.test(l) && /floor/.test(l); })(),
+  headlineLine({ ...TESTREP, test: { ...TESTREP.test, shortBy: 4.2 } }));
+check("a withheld grade says none — reason, never \"null/100\"",
+  (() => { const l = headlineLine({ mode: "Squat — normal protocol", score: null, noGrade: "no complete rep found" });
+    return !/null/.test(l) && /^Score: none — no complete rep found$/.test(l); })(),
+  headlineLine({ mode: "Squat — normal protocol", score: null, noGrade: "no complete rep found" }));
+check("a jump with no trustworthy height names ITS reason, not a generic one",
+  /jump height unavailable/.test(headlineLine({ mode: "Jump — basketball focus", score: null, noGrade: "x" })),
+  headlineLine({ mode: "Jump — basketball focus", score: null, noGrade: "x" }));
+check("a graded quality report still prints score/100 with its letter",
+  /^Score: 77\/100 · T — Test label$/.test(headlineLine({ mode: "Squat — normal protocol", score: 77 })),
+  headlineLine({ mode: "Squat — normal protocol", score: 77 }));
+check("the drawn surfaces branch on rep.test BEFORE anything calls gradeFor",
+  /if \(r\.test\) \{[\s\S]{0,1200}rep test ·/.test(src) && /if \(lastReport\.test\) \{/.test(src),
+  "a count is being painted through the grade machinery again");
+check("the CSV's reps column keeps the COUNTED reps on a rep test",
+  /reps: rep\.test \? rep\.test\.count : \(Array\.isArray\(rep\.reps\)/.test(src));
+
 console.log(fails ? `\n${fails}/${ran} FAILED` : `\n${ran}/${ran} record checks passed`);
 process.exit(fails ? 1 : 0);

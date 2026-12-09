@@ -322,5 +322,78 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
     [rep2.subs["Jump (flight)"], rep2.subNotes?.["Jump (flight)"]]);
 }
 
+
+/* ── 8. rules-0.9.5 — THE DECLARED WINDOW COVERS EVERY MEDIAN, not just completion ──
+   v0.9.16 shipped an athlete rep counter that moved Chain Completion only, while the note
+   beside it promised the extra detections "did NOT count against the grade". That promise
+   was false: elbowMed / getUpMed / hMed / sagMed averaged EVERY row, so declaring 1 burpee
+   in a clip with a second, bigger jump in it let that stranger move 65% of the composite.
+   Both sides are pinned inside ONE clip — same frames, same floor line, same body scale —
+   so the only thing that can move a number between them is the slice itself. */
+{
+  const two = buildClip({ reps: 1 });
+  const push = pts => { two.push({ t: two.length * 0.1, pts }); };
+  for (let i = 0; i < 26; i++) push(plankPose(i >= 20));                    // a slower get-up…
+  for (let i = 0; i < 3; i++) push(standPose());
+  for (const g of [0, 12, 24, 28, 24, 12, 0]) push(jumpPose(g, false));     // …and a much bigger jump
+  for (let i = 0; i < 6; i++) push(standPose());
+  const solo = analyzeBurpee(buildClip({ reps: 1 }), CFG());                // that one chain, alone
+  const d1 = analyzeBurpee(two, CFG({ repsDeclared: 1 }));                  // "I did ONE burpee"
+  const d2 = analyzeBurpee(two, CFG({ repsDeclared: 2 }));                  // both chains graded
+  const FORM = ["Push-up depth", "Jump (flight)", "Get-up (bottom→air)", "Plank line"];
+  check("window is real: left alone, the second chain DOES move the jump median",
+    d2.subs["Jump (flight)"] !== d1.subs["Jump (flight)"],
+    [d1.subs["Jump (flight)"], d2.subs["Jump (flight)"]]);
+  /* ±5, not ±0: the floor line and the body scale are measured across the WHOLE clip, so
+     adding 40 frames moves rep 1's height by a fraction of a pixel — 33 → 29 on a coarse
+     ramp. That is the ruler settling, not the stranger; the next check measures how far the
+     stranger actually moves it. */
+  const drift = k => Math.abs((d1.subs[k] ?? 0) - (solo.subs[k] ?? 0));
+  check("declared 1: every form median is the declared chain's, not the clip's",
+    FORM.every(k => drift(k) <= 5), FORM.map(k => [k, d1.subs[k], solo.subs[k], drift(k)]));
+  check("declared 1: and the difference is a rounding drift, not a stranger's jump",
+    Math.abs(d2.subs["Jump (flight)"] - d1.subs["Jump (flight)"]) > 3 * Math.max(...FORM.map(drift)),
+    [d1.subs["Jump (flight)"], d2.subs["Jump (flight)"], Math.max(...FORM.map(drift))]);
+  check("declared 1: so is the composite", Math.abs(d1.score - solo.score) <= 2, [d1.score, solo.score]);
+  check("declared 1: the other chain stays LISTED as evidence, it is not deleted",
+    d1.reps.length === 2 && d2.reps.length === 2, [d1.reps.length, d2.reps.length]);
+  /* The rep TEST answers "how many in the window", so a declaration must not shrink that
+     window — the app forces it null (pinned by text) and the analyzer must not count with
+     it either (pinned by the count). */
+  const t = analyzeBurpee(two, CFG({ testSec: 60, repsDeclared: 1 }));
+  check("a rep test counts what happened, never what was declared",
+    t.test.count === 2, t.test);
+  check("the settings builder never sends a declaration into rep-test mode",
+    /repsDeclared: activeTab === "burpee" && !\(Number\(\$\("burpeeTask"\)\.value\) \|\| 0\)/.test(src),
+    "the counter reaches the timed test and would shorten its window");
+}
+
+
+/* ── 9. A REP TEST'S "FLOOR" IS ABOUT THE CAMERA, NOT ABOUT HER LAST REP ──
+   The truncation warning is meant for the case that really loses reps: the recording stops
+   before the buzzer. Measuring the horizon to the END OF THE LAST DETECTED CHAIN gets that
+   backwards — an athlete who finishes her last burpee at 43 s of a 60 s test and then stands
+   still has a COMPLETE test, and would have been told her count was only a floor. The horizon
+   is the last FRAME. Same chain, same frames, one difference: extra quiet footage after it. */
+{
+  const stopShort = buildClip({ reps: 1 });                       // last frame lands right after the rep
+  const keepRolling = stopShort.slice();                          // …same clip, camera keeps running
+  for (let i = 0; i < 20; i++) keepRolling.push({ t: keepRolling.length * 0.1, pts: standPose() });
+  const MARK = 5;                                                 // a 5 s window: past the rep, not past the roll
+  const a = analyzeBurpee(stopShort, CFG({ testSec: MARK }));
+  const b = analyzeBurpee(keepRolling, CFG({ testSec: MARK }));
+  check("same rep, more quiet footage: the count is unchanged", a.test.count === b.test.count && a.test.count === 1, [a.test, b.test]);
+  check("the clip that really stops early reports the gap it is missing", a.test.shortBy > 1, a.test.shortBy);
+  check("the clip that keeps rolling reports NO gap — a finished test is not a floor",
+    b.test.shortBy === 0, b.test.shortBy);
+  check("so the pace row only calls a count a FLOOR on the truncated one",
+    /FLOOR/.test(a.metrics.find(m => m[0] === "Pace")[2]) && !/FLOOR/.test(b.metrics.find(m => m[0] === "Pace")[2]),
+    [a.metrics.find(m => m[0] === "Pace")[2].slice(-60), b.metrics.find(m => m[0] === "Pace")[2].slice(-60)]);
+  check("the caller re-times the floor against the frames the sampler reached, not the trim",
+    /lastReport\.test\.shortBy = Math\.max\(0, lastReport\.test\.dur - Math\.max\(0, \(watchedTo - lastReport\.test\.t0\)/.test(src)
+    && /samplesInfo\.passTo/.test(src),
+    "the caller no longer relaxes the floor with the pass horizon — auto-trim would invent truncation");
+}
+
 if (failed) { console.log(`\n${failed} burpee check(s) FAILED`); process.exit(1); }
 console.log("\nburpee: all checks passed");

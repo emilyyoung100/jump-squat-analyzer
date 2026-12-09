@@ -83,17 +83,28 @@ about a factor of 2). Walking trips the first test and looks like continuous fli
 real clip read 7.8 s of "airborne" for a body that rose half a metre — so it is rejected
 rather than reported. When height cannot be verified the app says so in red, explains
 the specific reason (too few frames, feet never left the floor, walking, or a
-time-stretched slow-motion file), stops quoting benchmark comparisons built on it, caps
-the composite score at 62 and Explosiveness at 40, and leaves the angle and symmetry
-scores alone, because those still measure fine.
+time-stretched slow-motion file), stops quoting benchmark comparisons built on it, and
+WITHHOLDS the grade: Explosiveness goes n/a (its weight folds into what the clip did
+measure) and the composite is not printed at all. A capped number still reads as a
+verdict, and "62/C" was once handed out on a clip where zero flights passed validation.
+The angle and symmetry scores stay, because those still measure fine — and marking the
+takeoff and landing frames by hand in the Review panel recovers the whole grade from the
+same pose data, in seconds.
 
-**No grade for a chain that never happened:** the same no-misleading-number rule governs
-the Burpee tab. If a clip contains **zero complete chains** (every attempt skipped or
-broke a link of floor → push-up → feet recovered → jump), the composite grade is
-withheld entirely — the push-up and jump halves stay on screen as sub-scores, labeled as
-partials. Before v0.9.3 a good push-up half could carry an unfinished chain to a B; the
-chain-completion component alone was too light a tax. A blank grade is stored as blank
-plus the reason, never as a zero, and the CSV record names the event frames and
+**An unfinished chain is a result, not a missing measurement:** the same
+no-misleading-number rule governs the Burpee tab, and since rules-0.9.3 it points the
+other way from the jump tab. A clip with **zero complete chains** (every attempt skipped
+or broke a link of floor → push-up → feet recovered → jump) is graded on what it did
+measure — usually a low score, with Chain Completion naming the missing link on every
+row — because "you completed none of five" is a measurement. Before v0.9.3 a good
+push-up half could carry an unfinished chain to a B; the fix was to make completion 35%
+of the composite, not to hide the grade. In the timed rep test the headline IS a count of
+completed reps, printed as a count (a zero there is a zero, and the exports never say
+"14/100" for 14 burpees); if the recording stops before the clock does, the count is
+labeled a floor rather than a result. The athlete rep counter grades the reps it was
+told to: declare 3 and the 4th detection stays listed as evidence but stops moving the
+medians. Only a jump height that could not be measured withholds its grade — stored
+blank plus the reason, never as a zero — and the CSV record names the event frames and
 thresholds each number was measured against.
 
 **Clip speed selector:** a slow-motion file is already time-stretched (e.g. 240 fps footage

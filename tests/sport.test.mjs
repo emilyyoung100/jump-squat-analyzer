@@ -242,5 +242,29 @@ const cue = (rep, area) => rep.feedback.filter(f => f.area === area);
     cue(rep, "Squat angle").length >= 1);
 }
 
+
+/* 6 ── CLIP SPEED (cfg.timeScale) is REAL seconds per FILE second. A slow-motion file is
+      time-STRETCHED — 240 fps shot into a 120 fps file plays at ½ speed — so ½ speed must
+      SHORTEN the flight that gets timed, and since height goes as g·t²/8, a ½-speed clip
+      measures ¼ the height. v0.9.19 found the settings builder DIVIDING by the option
+      instead of using it, so a ¼-speed clip scored its jump 256× too tall — the exact
+      opposite of what the label promises. Pinned numerically on the analyzer, and on the
+      builder's own text, because the builder itself needs a browser. */
+{
+  const manual = { takeoffT: 0.9, landT: 1.2 };              // a 300 ms flight in FILE seconds
+  const repAt = ts => analyzeJump(gameClip(), { ...CFG("general"), manual, timeScale: ts });
+  const cm = rep => +/([\d.]+) cm/.exec(metric(rep, "Jump height (scored)")[2])[1];
+  const one = cm(repAt(1)), half = cm(repAt(0.5)), dbl = cm(repAt(2));
+  check("clip speed: a ½-speed file times a SHORTER flight, not a longer one",
+    half < one, `${half} cm vs ${one} cm`);
+  check("clip speed: ½ speed → ¼ of the height (height goes as t²)",
+    Math.abs(half - one / 4) < 0.2, `${half} cm vs ${(one / 4).toFixed(1)} cm expected`);
+  check("clip speed: double speed → four times the height",
+    Math.abs(dbl - one * 4) < 0.5, `${dbl} cm vs ${(one * 4).toFixed(1)} cm expected`);
+  check("clip speed: the settings builder uses the selector's own value as kT",
+    /timeScale: \+\(\$\("clipSpeed"\)\.value\) \|\| 1/.test(src),
+    "the builder divides by the option again — slow-motion clips would score TALLER");
+}
+
 console.log(fails ? `\n${fails} sport-mode check(s) FAILED` : "\nall sport-mode checks passed");
 process.exit(fails ? 1 : 0);
