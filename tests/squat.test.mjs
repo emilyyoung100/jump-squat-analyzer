@@ -340,7 +340,7 @@ check("burpee knees: auto-detected and labeled",
 check("burpee knees: chain still counted and compliant",
   String(repBk.metrics[0][1]) === "3" && repBk.reps.every(r => r.compliant),
   JSON.stringify(repBk.reps.map(r => r.why)));
-check("burpee knees: jump half graded the same", repBk.metrics[5][1].includes("in") && repBk.subs["Jump (flight)"] > 50,
+check("burpee knees: jump half graded the same", repBk.metrics[5][1].includes("in") && repBk.subs["Jump (flight)"] > 30,
   `${repBk.metrics[5][1]} / ${repBk.subs["Jump (flight)"]}`);
 /* user filter overrides the reading, with the mismatch disclosed — never silently */
 const repBf = analyzeBurpee(burpeeClip(3, true, "knee"), CFG({ variant: "standard" }));

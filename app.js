@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.16 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.17 · 2026-12-08";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -2002,7 +2002,7 @@ function analyzeBurpee(samples, cfg) {
     for (let i = f.a; i <= f.end; i++) {
       const p = at(i);
       const e = (ang(p[LM.L_SHO], p[LM.L_ELB], p[LM.L_WRI]) + ang(p[LM.R_SHO], p[LM.R_ELB], p[LM.R_WRI])) / 2;
-      if (e < minElbow) { minElbow = e; elbowAt = i; }
+      if (e <= minElbow) { minElbow = e; elbowAt = i; }   // ties go to the LAST bottom frame: the bottom of the rep is where the push-off starts
     }
     let kneeClear = NaN, knAng = NaN, cnt = 0;
     for (let i = f.a; i <= f.end; i++) {
@@ -2050,13 +2050,21 @@ function analyzeBurpee(samples, cfg) {
       }
       if (d2 > sagWorst) { sagWorst = d2; sagAt = i; }
     }
-    const getUp = fl ? (fl.t0 - samples[f.end].t) * kT : null;   // clock starts as the feet leave, not at a tilt-run tail
+    /* rules-0.9.4: the get-up clock starts at the BOTTOM of the push-up — the frame of
+       max elbow flexion — and stops at takeoff. v0.9.12 moved the start to the
+       foot-leave frame to fix a tilt-tail bug, but foot-leave and takeoff are the same
+       event: the component had degenerated into measuring the start of the jump to the
+       jump itself (a shipped report reads "→air 0.00 s" and scores 100/100 for it).
+       The athlete cue always promised "from the bottom of the push-up to your feet
+       leaving the floor" — the measurement now finally matches the cue, and the push-
+       off duration can never come out near zero by construction. */
+    const getUp = fl ? Math.max(0, (fl.t0 - samples[elbowAt].t) * kT) : null;
     const tFlight = fl ? (fl.t1 - fl.t0) * kT : null;
     const h = flightHeightM(tFlight);
     const why = [];
     if (!fl) why.push("no jump after the push-up");
     else if (tFlight < 0.12) why.push("no real jump (flight too short)");
-    if (getUp !== null && getUp > 2.0) why.push(`slow transition (${getUp.toFixed(1)} s floor→air)`);
+    if (getUp !== null && getUp > 2.0) why.push(`slow transition (${getUp.toFixed(1)} s bottom→air)`);
     if (minElbow > 100) why.push("shallow push-up");
     if (dev > 0.10) why.push(rowVariant === "knee" ? "hips piking over the knee line" : "hip sag in the plank");
     return { f, fl, t: samples[f.a].t, minElbow, elbowT: samples[elbowAt].t, sag: dev, sagWorst,
@@ -2116,7 +2124,14 @@ function analyzeBurpee(samples, cfg) {
   const compliant = rows.filter(x => x.compliant);
   const med_ = a => { const v = a.filter(Number.isFinite); return v.length ? med(v) : null; };
   const elbowMed = med_(rows.map(r => r.minElbow)), getUpMed = med_(rows.map(r => r.getUp));
-  const flightMed = med_(rows.map(r => r.tFlight)), hMed = med_(rows.map(r => r.h));
+  const flightMed = med_(rows.map(r => r.tFlight));
+  /* rules-0.9.4: the SCORE only sees flights the two independent height methods agree
+     on. A flight whose hang time implies 9 in while the hips measurably rose 0 in is a
+     camera artifact (zoom/pan/crop) — the report says so in words — and until this fix
+     the score used that height anyway and could print a perfect 100 for it (exported
+     report 12/8: Jump 100 beside "disagree — a camera problem"). Excluded flights stay
+     in flightMed and in every breakdown row: measured, displayed, just not believed. */
+  const hMed = med_(rows.map(r => r.fl && r.agrees === false ? null : r.h));
   const sagMed = med_(rows.map(r => r.sag));
   const done = compliant.length;
   /* The clip's position: the majority vote of the per-rep detections, then the
@@ -2136,7 +2151,12 @@ function analyzeBurpee(samples, cfg) {
          clip gets is close to what the film deserves.
        · The ramps are steeper everywhere (see the table in burpee.test.mjs): a 100°
          push-up scores 66, not 82; a 1.2 s floor→air scores 74, not 92; a 6 in jump
-         scores 38, not 58. A-territory now needs genuinely good burpees. */
+         scores 38, not 58. A-territory now needs genuinely good burpees.
+       rules-0.9.4 made good on that promise by fixing two calibration bugs that made
+       the strictness fake in her real clips: the jump ramp read CENTIMETRES against an
+       INCH scale (a 9.4 in jump maxed the scale at 100), and the floor→air clock
+       started at foot-leave — the same instant as takeoff — so the component measured
+       ~0.00 s and paid a permanent 100. See the ramp comments below. */
   /* ---- Athlete REP COUNTER (cfg.repsDeclared) ----
      The coach/athlete says how many burpees were actually performed, and Chain
      Completion is graded against THAT count instead of the detector's attempt list.
@@ -2164,8 +2184,17 @@ function analyzeBurpee(samples, cfg) {
       : `Completion graded against your declared count of ${declared} — one declared rep, one graded rep.`;
   const parts = [
     ["Push-up depth", elbowMed === null ? null : Math.round(ramp(elbowMed, [[70, 100], [85, 94], [95, 78], [105, 52], [120, 28]])), .20],
-    ["Jump (flight)", hMed === null ? null : Math.round(ramp(hMed * 100, [[2, 12], [6, 38], [12, 74], [18, 92], [24, 100]])), .20],
-    ["Floor→air speed", getUpMed === null ? null : Math.round(ramp(getUpMed, [[0.3, 100], [0.8, 90], [1.2, 74], [1.8, 48], [2.6, 22]])), .15],
+    /* rules-0.9.4 UNIT FIX: hMed is metres, ×100 gives CENTIMETRES — but these anchors
+       were written and documented as INCHES ("a 6 in jump scores 38"). Until the /2.54
+       here, a 9.4 in (23.7 cm) burpee jump maxed the scale at 100 and even 12 cm read
+       as a mid-70s jump; both rules-0.9.2 ([20,100] → max at 7.9 in) and 0.9.3 shipped
+       with the ruler lying. Now 6 in → 38, 12 in → 74, 24 in → 100, as promised. */
+    ["Jump (flight)", hMed === null ? null : Math.round(ramp(hMed * 100 / 2.54, [[2, 12], [6, 38], [12, 74], [18, 92], [24, 100]])), .20],
+    /* Get-up (bottom→air) is the renamed old floor-to-air component, fixed by the
+       clock change above: the ramp is
+       re-timed for the honest quantity (bottom-to-air — an elite snap is ~0.5 s, not
+       the 0.3 s the degenerate clock was awarding), so 0.5 s → 100 and 1.3 s → 74. */
+    ["Get-up (bottom→air)", getUpMed === null ? null : Math.round(ramp(getUpMed, [[0.5, 100], [0.9, 88], [1.3, 74], [1.9, 48], [2.8, 20]])), .15],
     ["Plank line", sagMed === null ? null : Math.round(ramp(sagMed, [[0.03, 100], [0.05, 82], [0.08, 55], [0.12, 28], [0.16, 10]])), .10],
     ["Chain completion", Math.round(compNum / compDen * 100), .35]
   ];
@@ -2175,8 +2204,10 @@ function analyzeBurpee(samples, cfg) {
      Chain completion always measures, so it is always a number. */
   const whyMissing = {
     "Push-up depth": "no floor (plank or knees) phase in this clip — nothing to read elbow depth from",
-    "Jump (flight)": "no flight passed validation — no height to score",
-    "Floor→air speed": "no floor phase followed by a jump — nothing to time",
+    "Jump (flight)": flightMed !== null
+      ? "the flights in this clip failed the height agreement check — hang time disagreed with the measured hip rise (camera motion, not your form), so the score refused the height"
+      : "no flight detected — no height to score",
+    "Get-up (bottom→air)": "no floor phase followed by a jump — nothing to time",
     "Plank line": "no floor phase in this clip — no body line to read"
   };
   const subNotes = {};
@@ -2223,9 +2254,11 @@ function analyzeBurpee(samples, cfg) {
       ["Chains attempted", String(rows.length), `${done} complete (${compliant.length ? `${compliant.filter(r => r.fl).length} with both halves clean` : "none fully clean"}) — see breakdown${declared !== null ? ` · ${declaredNote}` : ""}`],
       ["Push-up position", variant === "knee" ? "Knee variation" : "Standard (toes)", cfg.variant === "auto" || !cfg.variant ? "auto-detected" : "user filter"],
       ["Push-up depth (elbow @ bottom)", elbowMed !== null ? `${elbowMed.toFixed(0)}°` : "n/a", elbowMed !== null && elbowMed <= 100 ? "chest down ✓" : "shallow"],
-      ["Floor → air transition", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 1.2 ? "explosive ✓" : getUpMed !== null && getUpMed <= 2 ? "acceptable" : "grinding"],
+      ["Bottom → air (get-up)", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 0.9 ? "explosive ✓" : getUpMed !== null && getUpMed <= 1.8 ? "acceptable" : "grinding"],
       ["Flight time", flightMed !== null ? `${(flightMed * 1000).toFixed(0)} ms` : "n/a", ""],
-      ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100) : "no flight detected"],
+      ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100)
+        : flightMed !== null ? "withheld — the timed flight disagreed with the measured hip rise (camera motion, not your form); see the hips-actually-rose row"
+        : "no flight detected"],
       /* The same clearance bias the Jump tab discloses, because it is the SAME shared
          threshold and the SAME height function — a mode that stayed silent about the bias
          would be the two-modes-disagreeing bug wearing a different hat. Burpee jumps are
@@ -2281,7 +2314,7 @@ function analyzeBurpee(samples, cfg) {
   }
   if (getUpMed !== null) {
     if (getUpMed > 2) add("warn", "Transition", `Measured: ${getUpMed.toFixed(1)} seconds from the bottom of the push-up to your feet leaving the floor — that is ${cmpS(getUpMed)}. What that means: the floor became a rest stop; the video shows recovery, not a burpee. Do this: at the bottom, snap your feet in UNDER your hips (not wide), keep the hips low, and leave the ground the instant your feet land — 'push, snap, fly' on one beat.`, cueT.trans);
-    else add("good", "Transition", `Measured: ${getUpMed.toFixed(2)} seconds from floor to air — about ${cmpS(getUpMed)}. What that means: no brakes between the push and the jump — that snap is what makes a burpee power, not just punishment. Do this: keep the beat; a metronome count of 'two!' off the floor matches this.`, cueT.trans);
+    else add("good", "Transition", `Measured: ${getUpMed.toFixed(2)} seconds from the bottom of your push-up until your feet left the floor — about ${cmpS(getUpMed)}. What that means: no brakes between the push and the jump — that snap is what makes a burpee power, not just punishment. Do this: keep the beat; a metronome count of 'two!' off the floor matches this.`, cueT.trans);
   } else if (!rows.some(r => r.f))
     /* No floor phase anywhere in the clip: there is nothing to time a floor→air
        transition FROM. Saying "no jump followed the push-up" here would blame the
@@ -3040,7 +3073,7 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.9.3";
+const RULES_VERSION = "rules-0.9.4";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,

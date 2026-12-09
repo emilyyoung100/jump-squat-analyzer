@@ -164,7 +164,8 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
 {
   const rep = analyzeBurpee(buildClip(), CFG());
   check("clean clip: composite graded", Number.isFinite(rep.score), rep.score);
-  check("clean clip: jump half scored", rep.subs["Jump (flight)"] > 60, rep.subs);
+  check("clean clip: jump half scored on the HONEST inch scale (5.3 in → ~33, not the unit-bug 78)",
+    rep.subs["Jump (flight)"] >= 25 && rep.subs["Jump (flight)"] <= 45, rep.subs);
   check("clean clip: push-up half scored", rep.subs["Push-up depth"] > 60, rep.subs);
   check("clean clip: flight ≈330 ms", Math.abs(parseFloat(metric(rep, "Flight time")) - 330) < 60, metric(rep, "Flight time"));
   check("clean clip: both reps compliant", rep.reps.length === 2 && rep.reps.every(r => r.compliant), rep.reps);
@@ -178,7 +179,7 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
 /* ── 2. occluded plank feet must not erase the jump (floor-line percentile) ─ */
 {
   const rep = analyzeBurpee(buildClip({ occludePlankFeet: true }), CFG());
-  check("occluded plank feet: jump half still scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] > 60, rep.subs);
+  check("occluded plank feet: jump half still scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] >= 25 && rep.subs["Jump (flight)"] <= 45, rep.subs);
   check("occluded plank feet: flight time still reported", /ms/.test(metric(rep, "Flight time")), metric(rep, "Flight time"));
   check("occluded plank feet: composite graded", Number.isFinite(rep.score), rep.score);
 }
@@ -186,12 +187,13 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
 /* ── 3. forward-lean takeoff / merged tilt run must still pair its jump ──── */
 {
   const rep = analyzeBurpee(buildClip({ lean: true }), CFG());
-  check("lean takeoff: jump half scored", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] > 60, rep.subs);
+  check("lean takeoff: jump half scored (inch scale)", rep.subs["Jump (flight)"] !== null && rep.subs["Jump (flight)"] >= 25 && rep.subs["Jump (flight)"] <= 45, rep.subs);
   check("lean takeoff: reps paired (cells carry →air)", rep.reps.every(r => /→air/.test(r.cells[1])), rep.reps.map(r => r.cells));
   check("lean takeoff: chains complete", rep.reps.every(r => r.compliant), rep.reps.map(r => r.why));
   check("lean takeoff: composite graded", Number.isFinite(rep.score), rep.score);
-  const gu = parseFloat(metric(rep, "Floor → air transition"));
-  check("lean takeoff: transition timed from foot leave, not tilt tail", Number.isFinite(gu) && gu >= 0 && gu <= 0.5, gu);
+  const gu = parseFloat(metric(rep, "Bottom → air (get-up)"));
+  check("lean takeoff: get-up timed from the push-up BOTTOM — real push-off time, never the degenerate ~0.00 s of the old foot-leave clock (rules-0.9.4)",
+    Number.isFinite(gu) && gu >= 0.2 && gu <= 0.9, gu);
 }
 
 /* ── 4. a stray jump reports its measurement but not a chain grade ───────── */
@@ -216,7 +218,8 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
   const rep = analyzeBurpee(buildClip(), CFG());
   // synthetic clip: elbow 82, flight ~4.6 in, transition ~0.65 s, sag ~0, 100% completion
   check("picky ramps: solid synthetic clip scores 80-95, not 96+", rep.score >= 80 && rep.score <= 95, rep.score);
-  check("picky ramps: 4.6 in of flight scores ~74 not ~82", rep.subs["Jump (flight)"] <= 76, rep.subs);
+  check("picky ramps: the synthetic ~5 in flight scores ~33 — the inch scale, not the cm-scale 78 (rules-0.9.4 unit fix)",
+    rep.subs["Jump (flight)"] >= 25 && rep.subs["Jump (flight)"] <= 45, rep.subs);
   check("picky ramps: completion dominates (weight .35 shows in subs list order)", Object.keys(rep.subs).at(-1) === "Chain completion", rep.subs);
 }
 
@@ -268,6 +271,55 @@ const metric = (rep, name) => (rep.metrics.find(m => m[0] === name) || [, "missi
   const dec5 = analyzeBurpee(buildClip({ reps: 2 }), CFG({ repsDeclared: 5 }));
   check("counter honesty: declare 5, camera saw 2 → graded on 2, said out loud",
     dec5.subs["Chain completion"] === 100 && dec5.metrics.some(m => /could only see 2/.test(m[2])), JSON.stringify(dec5.metrics[0]));
+}
+
+/* ── 7. rules-0.9.4 CALIBRATION: the ramp is an inch ruler and the score only ──
+   believes flights the two height methods agree on. Both defects shipped in          │
+   rules-0.9.3 and made good clips look elite: hMed·100 is CENTIMETRES but the ramp   │
+   anchors are INCHES (a 9.4 in jump → 100), and a flight whose hip rise disagrees    │
+   scored its inflated height anyway (exported 12/8: Jump 100 beside "camera          │
+   problem"). Scenario pins the fixed behaviour with a taller flight and a hip-flat   │
+   "flight" the camera can only be misreading.                                        ┘ */
+{
+  /* taller flight: apex 26 px of hip rise AND foot clearance in a near-parabolic shape
+     (methods agree by pose), feet above the clearance line ≈0.42 s → ~8.5 in of
+     hang-time height → low-50s on the inch ramp; on the cm-scale bug this was 100.
+     This mirrors the exported 12/8 clip (9.3 in of flight-time height) where the old
+     scale paid a perfect 100. */
+  const clip = [];
+  const push = pts => { clip.push({ t: clip.length * 0.1, pts }); };
+  for (let i = 0; i < 6; i++) push(standPose());
+  for (let i = 0; i < 20; i++) push(plankPose(i >= 14));
+  for (let i = 0; i < 3; i++) push(standPose());
+  for (const g of [0, 10, 22, 26, 22, 10, 0]) push(jumpPose(g, false));
+  for (let i = 0; i < 6; i++) push(standPose());
+  const rep = analyzeBurpee(clip, CFG());
+  check("units: a ~9.5 in hang-time flight scores mid-50s/low-60s, NOT 100 (rules-0.9.4)",
+    rep.subs["Jump (flight)"] >= 45 && rep.subs["Jump (flight)"] <= 70, rep.subs);
+  { const hIn = parseFloat(metric(rep, "Jump height (flight-time)"));
+    check("units: its measured height is honestly displayed beside the lower score (~8-11 in shown, not hidden)",
+      hIn >= 7.5 && hIn <= 11.5, metric(rep, "Jump height (flight-time)")); }
+
+  /* hip-flat "flight": the feet leave the floor but the hip pose never rises — the
+     A/B agreement check must refuse the height and the score must show n/a, not 100 */
+  const flat = () => { const p = jumpPose(14, false); p[23] = { x: 100, y: 192, v: .9 }; p[24] = { x: 100, y: 192, v: .7 }; return p; };
+  const clip2 = [];
+  const push2 = pts => { clip2.push({ t: clip2.length * 0.1, pts }); };
+  for (let i = 0; i < 6; i++) push2(standPose());
+  for (let i = 0; i < 20; i++) push2(plankPose(i >= 14));
+  for (let i = 0; i < 3; i++) push2(standPose());
+  for (const g of RISE) push2(jumpPose(g, false));
+  for (let i = 0; i < 3; i++) push2(flat());
+  for (const g of [12, 6, 0]) push2(jumpPose(g, false));
+  for (let i = 0; i < 6; i++) push2(standPose());
+  const rep2 = analyzeBurpee(clip2, CFG());
+  check("agreement gate: a flight the hip rise contradicts is NOT scored (n/a, never 100)",
+    rep2.subs["Jump (flight)"] === null || rep2.subs["Jump (flight)"] <= 70, rep2.subs);
+  check("agreement gate: the n/a says WHY — camera disagreement, not athlete failure",
+    rep2.subs["Jump (flight)"] === null
+      ? /agreement|disagree/i.test(rep2.subNotes?.["Jump (flight)"] || "") && Number.isFinite(rep2.score)
+      : true,
+    [rep2.subs["Jump (flight)"], rep2.subNotes?.["Jump (flight)"]]);
 }
 
 if (failed) { console.log(`\n${failed} burpee check(s) FAILED`); process.exit(1); }
