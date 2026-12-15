@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.2 · 2026-12-03";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.3 · 2026-12-14";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1176,6 +1176,15 @@ function analyzeJump(samples, cfg) {
   // Task 1: the shared sub-frame timer — identical math in every mode that times events
   let tTakeoff = subFrameEdge(samples, footUp, i0, i0 + 1, thr);
   let tLand = subFrameEdge(samples, footUp, i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
+  /* Frame-level events for the report rows. The sub-frame clock crosses the
+     flight line BETWEEN frames, so "the takeoff frame" is defined as the first
+     whole frame with the feet above that line, and the landing frame as the
+     first whole frame back below it. If the clip ends while the feet are still
+     up, the touchdown is not on camera — everything that depends on it must
+     then say so honestly instead of reading a mid-air frame as a landing. */
+  const tookOff = footUp[apex] > thr;
+  const airStart = tookOff ? i0 + (footUp[i0] > thr ? 0 : 1) : -1;
+  const landingFrame = tookOff && i1 <= n - 1 && footUp[i1] <= thr ? i1 : null;
   /* slow-mo files are time-stretched: kT = real seconds per file second */
   const kT = cfg.timeScale || 1;
   let tFlight = Math.max(0, tLand - tTakeoff) * kT;
@@ -1241,6 +1250,25 @@ function analyzeJump(samples, cfg) {
      cue about an unseen phase must say OUT OF VIEW instead of guessing. */
   const lP = at(Math.min(n - 1, i1 + 1));
   const landKnee = avg([ang(lP[LM.L_ANK], lP[LM.L_KNE], lP[LM.L_HIP]), ang(lP[LM.R_ANK], lP[LM.R_KNE], lP[LM.R_HIP])]);
+  /* Post-contact ABSORPTION: landKnee reads the contact frame; what actually
+     protects the joints is how much the legs bend in the 0.35 s AFTER touchdown.
+     A leg that never passes ~140° is landing stiff (force stacks on ankles and
+     spine); a leg that folds past ~85° is a collapse, not an absorb. The window
+     ends at the next airborne frame so a rebound or the next rep can't pollute it. */
+  let absorbKnee = null;
+  {
+    const tLnd = Number.isFinite(tLand) ? tLand : samples[Math.min(n - 1, i1 + 1)].t;
+    for (let k = 0; k < n; k++) {
+      if (samples[k].t < tLnd - 1e-9) continue;
+      if (samples[k].t > tLnd + 0.35) break;
+      if (footUp[k] > thr) break;
+      const p = at(k);
+      if ((p[LM.L_KNE].v ?? 1) < 0.4) continue;
+      const ka = avg([ang(p[LM.L_ANK], p[LM.L_KNE], p[LM.L_HIP]), ang(p[LM.R_ANK], p[LM.R_KNE], p[LM.R_HIP])]);
+      if (absorbKnee === null || ka < absorbKnee) absorbKnee = ka;
+    }
+    if (landingFrame === null) absorbKnee = null;   // no touchdown on camera → no post-contact window to measure
+  }
   const landVis = Math.min(lP[LM.L_KNE].v ?? 1, lP[LM.L_ANK].v ?? 1);
   const takeoffVis = Math.min(tP[LM.L_KNE].v ?? 1, tP[LM.L_ANK].v ?? 1, tP[LM.L_HIP].v ?? 1);
   const kneeL = ang(cP[LM.L_ANK], cP[LM.L_KNE], cP[LM.L_HIP]);
@@ -1291,8 +1319,8 @@ function analyzeJump(samples, cfg) {
   /* ---------- scoring ---------- */
   const bench = SPORT_BENCH[cfg.sport] || SPORT_BENCH.general;
   const levelExp = { beginner: 30, recreational: 42, advanced: 55, elite: 68 }[cfg.level];
-  const loadPenalty = cfg.loadKg > 0 ? Math.min(15, cfg.loadKg / mass * 40) : 0; // loaded jumps are lower — normalize expectation
-  const heightScore = clamp01(jumpCm / (levelExp + loadPenalty + 8)) * 100;
+  const loadPen = loadExpectedAdjust(cfg);   // loaded jumps are naturally lower — expectation comes DOWN, not up (v0.9.3 sign fix)
+  const heightScore = clamp01(jumpCm / (Math.max(15, levelExp - loadPen) + 8)) * 100;
 
   const depthScore = depthCm < 5 ? 10 : ramp(knee, [[50, 68], [62, 84], [80, 98], [95, 100], [110, 99], [122, 80], [132, 48], [146, 28]]);
   const extScore = clamp01(((extHip + extKnee) / 2 - 140) / 35) * 100;
@@ -1384,7 +1412,7 @@ function analyzeJump(samples, cfg) {
     if (fpsEff < 12) bad.push("frame rate too low to time flight");
     if (!(rise > 0.02 && hF > rise * 0.45 && hF < rise * 2.2)) bad.push("flight time and hip rise disagree");
     if (hF >= 1.2) bad.push("implied height not human");
-    return { t: tT, scored: i0 <= apex && apex <= i1,
+    return { t: tT, scored: i0 <= apex && apex <= i1, hCm: hF * 100,
              cells: [`flight ${(tf * 1000).toFixed(0)} ms`, `height ${showIn(hF * 100)}`, `hip rise ${showIn(rise * 100, 1)}`],
              compliant: !bad.length, why: bad.join(", ") };
   });
@@ -1410,6 +1438,14 @@ function analyzeJump(samples, cfg) {
         heightTrusted ? `${showCm(jumpCm)} · via ${method}` : "no validated flight phase — every estimate that needs one (velocity, power, benchmark tier) is withheld until the frames are confirmed in the Review panel"],
       ["Flights detected", String(flights.length),
         `${jumpReps.filter(x => x.compliant).length} passed validation${manualConfirm ? " · athlete-confirmed takeoff & landing used for scoring" : " · the best valid flight was scored"}${flights.length > 1 ? " · others listed in the breakdown" : ""}`],
+      /* The event frames, on the record: a claim about takeoff or landing is only
+         as good as the frame it points at, so the report names the frame numbers
+         and the scrub-to time. The sub-frame clock crosses the flight line
+         between frames — these rows are the first WHOLE frames on each side. */
+      ["Takeoff frame", tookOff ? `${airStart} · ${tTakeoff.toFixed(2)} s` : "no airborne frame at the apex",
+        tookOff ? `first frame with the feet above the flight line (sub-frame crossing at ${tTakeoff.toFixed(3)} s) · verify it in the Review-the-frames panel with ▲` : "the feet never read airborne around the hip apex, so there is no flight to time from this clip"],
+      ["Landing frame", landingFrame !== null ? `${landingFrame} · ${tLand.toFixed(2)} s` : "not on camera — the clip ends before the feet come back down",
+        landingFrame !== null ? `first frame with the feet back below the flight line (sub-frame crossing at ${tLand.toFixed(3)} s) · knee absorption is measured from this frame forward 0.35 s` : "touchdown happens after the last frame — the landing must be in the video for absorption to be measured; re-shoot keeping the camera on the athlete through the landing, or mark the frame in the Review panel"],
       /* Task 2 — the two estimates are different quantities; name and show both. */
       ["Height A — flight time", hFromFlight > 0.01 ? showIn(hFromFlight * 100) : "n/a",
         flightValid ? `h = g·t²/8 from a ${(tFlight * 1000).toFixed(0)} ms flight, sub-frame interpolated @ ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`
@@ -1438,6 +1474,7 @@ function analyzeJump(samples, cfg) {
       ["Countermovement depth", showIn(depthCm, 1), `${showCm(depthCm)} · ${parallaxOK ? "clear dip" : "⚠ shallow/no crouch"}`],
       ["Knee angle at bottom", `${knee.toFixed(0)}°`, knee > 130 ? "shallow" : knee >= 80 ? "good" : "deep"],
       ["Trunk lean @ takeoff", `${leanTakeoff.toFixed(0)}°`, ""],
+      ["Knee absorption after contact", absorbKnee === null ? "not visible — post-contact frames missing or too obscured" : `${absorbKnee.toFixed(0)}°`, "deepest knee bend within 0.35 s of touchdown: 100–140° is a soft landing, >140° stiff, under 85° a collapse"],
       ["Head tilt @ apex", headTilt === null ? "n/a" : `${headTilt.toFixed(0)}°`, ""],
       ["Extension @ apex (hip/knee)", `${extHip.toFixed(0)}° / ${extKnee.toFixed(0)}°`, ""],
       ["Stance width", showIn(stanceCm, 1), `shoulders ${showIn(shW, 1)}`],
@@ -1460,6 +1497,17 @@ function analyzeJump(samples, cfg) {
      saved session record can say the same thing the screen says. */
   rep.noGrade = heightTrusted ? null : whyNoFlight;
   rep.perspective = jumpPerspective(jumpCm, cfg, bench, levelExp);
+  /* Fatigue across multiple flights in one clip: the spotter's "she's done" call,
+     computed from flight heights. Per-rep jump height is noisier than squat depth,
+     so the drift must clear 2 cm of total loss before it's named. */
+  {
+    const hs = jumpReps.filter(x => x.compliant && Number.isFinite(x.hCm) && x.hCm > 1).map(x => x.hCm);
+    const fr = hs.length >= 3 ? formDrift(hs, { minAbs: 2, degradeDir: -1 }) : null;
+    if (fr && !fr.held)
+      rep.perspective.push({ tier: "warn", txt: `Power is fading: flight height dropped ${Math.abs(fr.total).toFixed(1)} cm (${(Math.abs(fr.total) / hs[0] * 100).toFixed(0)}%) across the ${hs.length} measured jumps — first dip below the early-rep band at rep ${fr.breakRep ?? 2}. Plyometric quality shouldn't be trained into fatigue: rep ${fr.breakRep ?? 2} is this set's quality ceiling; the ground contacts at the end of a fading set are also where landing injuries happen.` });
+    else if (fr)
+      rep.perspective.push({ tier: "info", txt: `Flight height held steady across all ${hs.length} measured jumps — no measurable power fade. This set stayed quality work to the last rep.` });
+  }
   /* The movement-curve graph has to be drawn on the SAME yardstick the score
      uses, or the picture and the numbers disagree: hipHm is hip height above
      the detected floor line (so a panning camera can't tilt it) and base is the
@@ -1481,8 +1529,8 @@ function analyzeJump(samples, cfg) {
     ];
   }
   rep.feedback = jumpFeedback(subs, { knee, depthCm, leanTakeoff, headTilt, stanceCm, shW,
-    armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport,
-    heightTrusted, ev, flightValid, manualConfirm, plantT, landKnee, landVis, takeoffVis });
+    armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport, absorbKnee,
+    heightTrusted, ev, flightValid, manualConfirm, plantT, landKnee, landVis, takeoffVis, tookOff, landingFrame });
   /* Task 2: when the two height methods disagree, make it an inspectable cue,
      not a footnote — ▶ jumps to takeoff so the user can verify the event frames. */
   if (!flightValid && hipRise > 0.02 && hFromFlight > 0.01 && !agrees)
@@ -1515,14 +1563,55 @@ function ramp(x, pts) {
   return last[1];
 }
 
+/* One shared rule for "how much lower may a loaded jump be": 0.4 cm of expected
+   height per 1% of added load over total mass, capped at 15 cm. Used by the height
+   score AND the benchmark tier, so they can never disagree about what load buys. */
+function loadExpectedAdjust(cfg) {
+  const bw = cfg.bodyweightKg || 0, ld = cfg.loadKg || 0;
+  if (ld <= 0 || bw <= 0) return 0;
+  return Math.min(15, ld / (bw + ld) * 40);
+}
+
+/* ── Fatigue / form-breakdown detector ─────────────────────────────────────
+   Takes the per-rep series of one quality metric (squat depth cm, push-up hip
+   sag m, jump height cm) and answers the question a spotter answers by feel:
+   "when did her form break?" A least-squares slope says whether quality is
+   drifting with rep index at all; the breakdown rep is the first rep that
+   falls outside the band the early reps agreed on. Needs >= 3 measurable
+   reps — fewer than that is a trend invented from noise, so it returns null
+   and the report stays silent rather than guessing. */
+function formDrift(vals, opts) {
+  const { minAbs = 0, degradeDir = -1 } = opts || {};   // degradeDir: -1 = falling values are worse (depth/height), +1 = rising is worse (sag)
+  const v = vals.map(Number);
+  const n = v.length;
+  if (n < 3 || v.some(x => !Number.isFinite(x))) return null;
+  const mx = (n - 1) / 2, my = avg(v);
+  let num = 0, den = 0;
+  v.forEach((y, x) => { num += (x - mx) * (y - my); den += (x - mx) * (x - mx); });
+  const slope = den ? num / den : 0;                      // units per rep
+  const total = slope * (n - 1);
+  const drifting = slope * degradeDir > 0 && Math.abs(total) >= minAbs;
+  if (!drifting) return { slope: 0, total: 0, breakRep: null, n, held: true };
+  const early = v.slice(0, Math.max(2, Math.ceil(n / 3)));
+  const base = degradeDir < 0 ? Math.max(...early) : Math.min(...early);
+  const band = Math.max((Math.max(...early) - Math.min(...early)) * 1.5, Math.abs(base) * 0.06);
+  let breakRep = null;
+  v.forEach((y, x) => {
+    if (breakRep === null && x > 0 && (y - base) * degradeDir > band) breakRep = x + 1;   // 1-based rep number
+  });
+  return { slope, total, breakRep, n, held: false };
+}
+
 function jumpPerspective(cm, cfg, bench, levelExp) {
   const rows = [];
   const pct = Math.round(clamp01(cm / 95) * 100);
+  const loadPen = loadExpectedAdjust(cfg);
+  const exp = Math.max(15, levelExp - loadPen);
   let tier, tierTxt;
   if (cm >= bench.elite)      { tier = "elite";    tierTxt = `Elite ${cfg.sport} level — you're clearing the pro/college benchmark (${cmToIn(bench.elite).toFixed(0)}+ in / ${bench.elite}+ cm).`; }
   else if (cm >= bench.comp)  { tier = "comp";     tierTxt = `Competitive ${cfg.sport} level (benchmark ${cmToIn(bench.comp).toFixed(0)}–${cmToIn(bench.elite).toFixed(0)} in).`; }
-  else if (cm >= levelExp)    { tier = "level";    tierTxt = `At/above what's expected for a ${cfg.level} athlete of your profile (~${cmToIn(levelExp).toFixed(0)} in / ${levelExp} cm).`; }
-  else if (cm >= levelExp*0.7){ tier = "near";     tierTxt = `Below the ${cfg.level} benchmark (~${cmToIn(levelExp).toFixed(0)} in) — within reach with 6–8 weeks of plyometric work.`; }
+  else if (cm >= exp)         { tier = "level";    tierTxt = `At/above what's expected for a ${cfg.level} athlete of your profile${loadPen > 0 ? ` ADJUSTED for your ${showLb(cfg.loadKg)} load (${cmToIn(levelExp).toFixed(0)} in bodyweight expectation minus the ~${loadPen.toFixed(0)} cm load costs → ~${cmToIn(exp).toFixed(0)} in)` : ` (~${cmToIn(levelExp).toFixed(0)} in / ${levelExp} cm)`} — the raw height says "below", but for a loaded jump this IS on target.`; }
+  else if (cm >= exp * 0.7)   { tier = "near";     tierTxt = `Below the ${cfg.level} benchmark${loadPen > 0 ? ` even after the load adjustment (~${cmToIn(exp).toFixed(0)} in adjusted target)` : ` (~${cmToIn(levelExp).toFixed(0)} in)`} — within reach with 6–8 weeks of plyometric work.`; }
   else                        { tier = "develop";  tierTxt = `Development stage — biggest wins come from depth quality and arm drive right now.`; }
   rows.push({ tier, txt: tierTxt });
   rows.push({ tier: "info", txt: `Rough population scale (inches, cm in parentheses): average sedentary adult ~10–14 in (25–35 cm), regular gym-goer ~16–20 in (40–50 cm), competitive athlete ~22–28 in (55–70 cm), elite ${cfg.sport} players ~${cmToIn(bench.elite).toFixed(0)}+ in (${bench.elite}+ cm). Your ${showIn(cm, 1)} (${showCm(cm)}) ≈ top ${100 - pct}% of a 0–95 cm / 0–37 in scale.` });
@@ -1599,10 +1688,11 @@ function jumpFeedback(s, m) {
       else if (stepT < 0.07) add("warn", "Plant & penultimate step", `Only ${(stepT * 1000).toFixed(0)} ms between your plant mark and takeoff — either the plant mark sits a frame or two late, or the final step collapsed into the takeoff. Scrub a few frames earlier for first contact; a normal final step spends ~100–200 ms on the ground.`);
       else add("good", "Plant & penultimate step", `Final contact to takeoff: ${(stepT * 1000).toFixed(0)} ms — a quick, springy plant, which is exactly what converts the approach run into height. Keep the last step shorter and faster than the steps before it.`);
     } else add("info", "Plant & penultimate step", `Approach rhythm is the biggest single lever on a ${m.cfg_sport === "volleyball" ? "spike/block" : m.cfg_sport === "basketball" ? "layup/block" : "header"} jump: the last two steps drop the hips behind the takeoff leg and shorten ground contact (final plant ~100–200 ms). Mark the FINAL PLANT frame in the Review-the-frames panel and press Analyze again, and this cue becomes a measurement of your frames.`);
-    if ((m.landVis ?? 1) < 0.5) add("info", "Landing", "Out of view: the landing was cropped, obscured, or off the camera's zoom by the time the athlete came down — nothing about it can honestly be measured from this clip.");
-    else if (m.landKnee > 150) add("warn", "Landing", `Landing read nearly stiff-legged (knee ~${m.landKnee.toFixed(0)}°). That stacks the landing force on the joints: land toe-to-heel with soft knees (~120–140°), hips back, chest over the knees. This is the biggest injury lever in approach jumping${sp}`);
-    else if (m.landKnee >= 100) add("good", "Landing", `Soft landing read (knee ~${m.landKnee.toFixed(0)}°): the legs absorbed the drop instead of the ankles and back. Keep knees over toes and resist a knock-knee collapse${sp}`);
-    else add("ok", "Landing", `The landing collapsed deep (knee ~${m.landKnee.toFixed(0)}°). Absorb over ~0.2 s on a bent but controlled knee — if the knees fold past the point shown here, land the next rep taller${sp}`);
+    if (m.tookOff && m.landingFrame === null) add("info", "Landing", "Not on camera: the feet are still off the floor when the clip ends — touchdown happens after the last frame, so there is no landing to measure and nothing about it is being guessed. Re-shoot with the camera held on the athlete through the landing (or trim the clip a half-second longer) and this becomes a measured cue again.");
+    else if ((m.landVis ?? 1) < 0.5) add("info", "Landing", "Out of view: the landing was cropped, obscured, or off the camera's zoom by the time the athlete came down — nothing about it can honestly be measured from this clip.");
+    else if (m.absorbKnee !== null && m.absorbKnee < 85) add("warn", "Landing", `Post-contact fold: the knees collapsed to ${m.absorbKnee.toFixed(0)}° within 0.35 s of touchdown — past a soft bend into a give, and landing load at that depth piles onto the ACL and meniscus. Brace before contact, land taller (stop at ~110–130° of knee bend), and practice drop-ins from a low box to train the brake${sp}`);
+    else if ((m.absorbKnee ?? m.landKnee) > 140) add("warn", "Landing", `Landing read stiff-legged — the knee only reached ${(m.absorbKnee ?? m.landKnee).toFixed(0)}° ${m.absorbKnee !== null ? "in the 0.35 s after contact" : "at the contact frame"}. That stacks the landing force on the joints: land toe-to-heel with soft knees (~120–140°), hips back, chest over the knees. This is the biggest injury lever in approach jumping${sp}`);
+    else add("good", "Landing", `Soft, controlled absorption: the knee bent to ${(m.absorbKnee ?? m.landKnee).toFixed(0)}° after contact — the legs took the drop, not the ankles and the back. Keep knees over toes and resist a knock-knee collapse${sp}`);
   }
   return F;
 }
@@ -1767,6 +1857,8 @@ function analyzeSquat(samples, cfg) {
       ["Hip drop below standing", showIn(depthCm, 1), `${showCm(depthCm)} · ${depthCm >= 25 ? "deep" : depthCm >= 15 ? "moderate" : "shallow"}`],
       ["Knee angle @ bottom", `${kneeMed.toFixed(0)}°`, kneeMed <= 100 ? "parallel or below ✓" : "above parallel"],
       ["Still time @ bottom", `${holdMed.toFixed(2)} s`, protocol === "paused" ? (holdMed >= 1.2 ? "clean pause ✓" : "no true 1–2 s hold") : "reported; scored for the paused protocol"],
+      ...(cfg.loadKg > 0 && cfg.bodyweightKg > 0 ? [["Load (self-reported)", showLb(cfg.loadKg),
+        `${(cfg.loadKg / cfg.bodyweightKg * 100).toFixed(0)}% bodyweight · the camera cannot see the bar, so load never moves the form score — it only shapes the coaching context below`]] : []),
       ["Descent time", `${descMed.toFixed(2)} s`, descMed < 0.5 ? "dropping, not descending" : "controlled"],
       [`Trunk angle @ bottom (${front ? "front view" : "side view"})`, `${lean.toFixed(0)}°`, front ? "reads as lateral lean on a front clip" : "target 25–45° forward"],
       front
@@ -1817,6 +1909,28 @@ function analyzeSquat(samples, cfg) {
     else add("ok", "Trunk", `Very upright (${lean.toFixed(0)}°). Fine for a high-bar style; a little more forward set recruits more glute.`);
   }
 
+  /* Fatigue slope — what the eye catches on rep 9 of 10, computed instead:
+     least-squares drift of per-rep depth + the first rep outside the band the
+     early reps agreed on. The breakdown rep is today's working limit. */
+  {
+    const dSeries = bottoms.map(i => (base - hip[i]) * 100);
+    const fr = formDrift(dSeries, { minAbs: 3, degradeDir: -1 });
+    if (bottoms.length >= 3 && fr && !fr.held)
+      add("warn", "Fatigue", `Depth dropped ${Math.abs(fr.total).toFixed(1)} cm across the ${bottoms.length} reps (${Math.abs(fr.slope).toFixed(1)} cm/rep) — first fade at rep ${fr.breakRep ?? 2}. That rep is today's working limit: stop the set there, or split it — the last reps of a fading set are where squat injuries live, and they train the shallow pattern too.`, samples[bottoms[Math.min(bottoms.length - 1, (fr.breakRep || 2) - 1)]].t);
+    else if (bottoms.length >= 3 && fr)
+      add("good", "Fatigue", `Depth held across all ${bottoms.length} reps — no measurable fade (drift under the noise floor). The set stayed honest to the last rep; adding a rep or a little load next session is safe.`, null);
+  }
+  /* Load coaching context — honest about what the camera does and does not know:
+     weight on the bar is typed in by the user, never measured, so it changes the
+     advice, not the score. */
+  if (cfg.loadKg > 0 && cfg.bodyweightKg > 0) {
+    const pctBw = cfg.loadKg / cfg.bodyweightKg * 100;
+    add("info", "Load context", pctBw < 30
+      ? `${showLb(cfg.loadKg)} is ${pctBw.toFixed(0)}% of bodyweight — a power/light range: speed of the drive-up is the point here. If the depth still passes and the pause (if any) holds, the load is honest; move it only when sets stop looking identical.`
+      : pctBw <= 80
+      ? `${showLb(cfg.loadKg)} is ${pctBw.toFixed(0)}% of bodyweight — general strength range. The form rules do NOT loosen with load: a depth or line pass at 70% is worth more than ten at 40%. Expect the drive-up to slow in the last reps — that's fine until the depth fades (see the fatigue line).`
+      : `${showLb(cfg.loadKg)} is ${pctBw.toFixed(0)}% of bodyweight — near-maximal territory. Single-camera video cannot verify the bar load or your brace, and a heavy single is exactly where a depth fade turns into a low-back round: stop the set the moment depth or upright drive is lost, and spot heavy attempts regardless of what any app says.`);
+  }
   if (front && protocol !== "single") add("info", "View coverage", `Knee flexion and forward lean are approximations on this front clip (the sagittal plane runs along the camera axis). Pair a front clip with a side clip of the same set for the protocol-complete grade — history saves both.`, null);
   if (!front) add("info", "View coverage", `Knee valgus and pelvic level are not measurable from a side view, so they stay unmeasured rather than estimated. A second, front-facing clip of the same set completes the picture.`, null);
   if (protocol === "single") add("info", "Single-leg caveats", `Single-camera 2-D cannot see the free leg drifting fore/aft or torso rotation — film the set from BOTH front and side; the app compares the two sessions through saved history.`, null);
@@ -2715,6 +2829,17 @@ function pushFeedback(m) {
   else if (pike) add("warn", "Body line", `Slight pike (${pike.pike.toFixed(1)}° above the line). Under the ${R.pikeMax}° limit, but it shortens the chest's range: think ribs down, hips in line with the shoulders.`);
   if (!sag && !pike) add("good", "Body line", `Textbook line: worst rep only ${Math.abs(worstLineChord(m.geom)).toFixed(1)}° off the shoulder→${m.lineName.split("–").pop()} chord, well inside ${R.chordMax}° unsigned. Ear–shoulder–hip–support stayed one straight line — that rigidity is the whole point of the push-up.`);
 
+  /* Fatigue slope for the push-up: the line's sag per rep, trended. Sag growth
+     is THE core-gives-out signal, and it usually appears before the rep fails. */
+  {
+    const sSeries = m.geom.map(g => g.sagWorst).filter(Number.isFinite);
+    const fr = sSeries.length >= 3 ? formDrift(sSeries, { minAbs: 3, degradeDir: +1 }) : null;
+    if (fr && !fr.held)
+      add("warn", "Fatigue", `Hip sag grew ${Math.abs(fr.total).toFixed(1)}° across the ${sSeries.length} measured reps (${Math.abs(fr.slope).toFixed(1)}°/rep) — the line first slipped outside the early-rep band at rep ${fr.breakRep ?? 2}. The core quits before the chest does, and a sagging rep loads the lumbar spine instead of the arms: that rep is the set's real limit. End sets there, or split into shorter sets with the line re-set each rep.`);
+    else if (fr)
+      add("good", "Fatigue", `Body line held across all ${sSeries.length} measured reps — no sag creep with fatigue. The plank stayed one rigid unit to the last rep; adding volume next session is safe.`);
+  }
+
   /* smoothness: the two wobbles + the break angle's allowance, exactly as the method composes them */
   const hb = med(m.geom.map(g => g.hipWobble)), sw = med(m.geom.map(g => g.shWobble));
   const ex = med(m.geom.map(g => Math.max(0, g.brk - R.breakAllow)));
@@ -2768,7 +2893,7 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.9";
+const RULES_VERSION = "rules-0.10";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,

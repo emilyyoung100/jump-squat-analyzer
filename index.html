@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.2" />
+<link rel="stylesheet" href="style.css?v=0.9.3" />
 </head>
 <body>
 <header>
@@ -13,11 +13,11 @@
 </header>
 
 <nav class="tabs">
-  <button class="tab active" data-tab="jump">🦵 Jump Squat</button>
   <button class="tab" data-tab="squat">🏋️ Squat</button>
+  <button class="tab active" data-tab="jump">🦵 Jump Squat</button>
+  <button class="tab" data-tab="pushup">💪 Push-Up</button>
   <button class="tab" data-tab="burpee">🔥 Burpee</button>
   <button class="tab" data-tab="sport">🏀 Game Footage</button>
-  <button class="tab" data-tab="pushup">💪 Push-Up Form</button>
   <button class="tab" data-tab="guide">📘 Technique Guide</button>
 </nav>
 
@@ -181,7 +181,7 @@
 
     <div class="panel">
       <h3>Sub-scores</h3>
-      <p class="subnote">Anchors are hand-set thresholds from standard coaching practice (90–110° countermovement bottom, rigid plank line, ~2 s transition, etc.), weighted into the composite — not a validated normative database. The Technique Guide has the full scoring basis. Every score also stamps which version of these rules produced it (now <b>rules-0.9</b>): two sessions must share that stamp before their scores are compared, and it travels into the report, the PDF and the CSV record.</p>
+      <p class="subnote">Anchors are hand-set thresholds from standard coaching practice (90–110° countermovement bottom, rigid plank line, ~2 s transition, etc.), weighted into the composite — not a validated normative database. The Technique Guide has the full scoring basis. Every score also stamps which version of these rules produced it (now <b>rules-0.10</b>): two sessions must share that stamp before their scores are compared, and it travels into the report, the PDF and the CSV record.</p>
       <div id="subscores"></div>
     </div>
 
@@ -335,9 +335,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.2 · scoring rules rules-0.9 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.3 · scoring rules rules-0.10 · height methods A/B + agreement check · flight-time clearance stated · athlete-confirmed takeoff/landing · cue→frame evidence · local session history + CSV record · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.2"></script>
+<script type="module" src="app.js?v=0.9.3"></script>
 </body>
 </html>

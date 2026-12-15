@@ -32,16 +32,17 @@ const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function foo
              "function bodyScale(samples, heightCm)", "function ramp(x, pts)",
              "function analyzeSquat(samples, cfg)", "function analyzeBurpee(samples, cfg)", "function standLineOf(vals, nearAir, fallback = NaN)",
              "function analyzeJump(samples, cfg)", "function jumpFeedback(s, m)", "function jumpPerspective(cm, cfg, bench, levelExp)",
-             "function qualityGate(samples, cfg, mode)", "function subjectCrops(samples, vw, vh)"];
+             "function qualityGate(samples, cfg, mode)", "function subjectCrops(samples, vw, vh)",
+              "function formDrift(vals, opts)", "function loadExpectedAdjust(cfg)"];
 const body = [
   ...src.split("\n").filter(l => CONSTANTS.test(l)),
   grab("const SPORT_BENCH = {"),
   ...FNS.map(grab),
-  "return { analyzeSquat, analyzeBurpee, analyzeJump, qualityGate, subjectCrops };"
+  "return { analyzeSquat, analyzeBurpee, analyzeJump, qualityGate, subjectCrops, formDrift, loadExpectedAdjust };"
 ].join("\n");
 /* DOM-only helper and unit formatters are injected as stubs — the logic under
    test must not depend on them, only the metric STRINGS do. */
-const { analyzeSquat, analyzeBurpee, analyzeJump, qualityGate, subjectCrops } = new Function("LM", "trimMetrics", "showIn", "showCm",
+const { analyzeSquat, analyzeBurpee, analyzeJump, qualityGate, subjectCrops, formDrift, loadExpectedAdjust } = new Function("LM", "trimMetrics", "showIn", "showCm",
   "clamp01", "cmToIn", "showLb", "samplesInfo", "MODEL_NAME", "srcVideo", '"use strict";' + body)
   (LM, () => [], cm => (cm / 2.54).toFixed(1) + " in", cm => cm.toFixed(1) + " cm",
    x => Math.max(0, Math.min(1, x)), cm => cm / 2.54, kg => (kg * 2.205).toFixed(0) + " lb", null, "test-model",
@@ -455,6 +456,136 @@ check("out of frame: a clip that stays in shot is not framed-blocked",
   for (let i = 1; i < crops.length; i++)
     maxStep = Math.max(maxStep, Math.abs(cy(crops[i]) - cy(crops[i - 1])), Math.abs(crops[i].x - crops[i - 1].x));
   check("vertical crop: glides, no jitter between frames", maxStep < 25, `max ${maxStep.toFixed(1)} px/frame`);
+}
+
+
+/* ═══ v0.9.3 blocks (rules-0.10): fatigue slope · load handling · absorption ═══ */
+
+/* 17. FATIGUE SLOPE — formDrift is the spotter's "when did her form break?"
+    answered from the per-rep series: slope direction vs what counts as
+    degradation, a breakdown rep only for a real drift, and never a verdict
+    from fewer than three reps. Then integration: a squat set whose depth
+    fades rep by rep must come back as a warn, an even set as held. */
+{
+  const falling = formDrift([10, 9, 8, 6], { minAbs: 2, degradeDir: -1 });
+  check("formDrift: falling series (depth/height case) → drift, negative slope, a break rep",
+    falling && !falling.held && falling.slope < 0 && falling.breakRep !== null, JSON.stringify(falling));
+  const flat = formDrift([8, 8, 8, 8], { minAbs: 2, degradeDir: -1 });
+  check("formDrift: flat series → held, no fake fade", flat && flat.held && flat.breakRep === null, JSON.stringify(flat));
+  const rising = formDrift([1, 2, 3], { minAbs: 1, degradeDir: 1 });   // push-up sag: rising is what degrades
+  check("formDrift: rising series with degradeDir +1 (sag case) → drift",
+    rising && !rising.held && rising.slope > 0 && rising.breakRep !== null, JSON.stringify(rising));
+  const two = formDrift([9, 4], { minAbs: 1, degradeDir: -1 });
+  check("formDrift: two reps is not a trend — null, stay silent", two === null, String(two));
+
+  function fadeClip(depths, { down = 0.7, hold = 0.1, up = 0.5, rest = 0.7 } = {}) {
+    const out = [];
+    let t = 0;
+    const seg = (d, dur) => {
+      for (let k = 0; k < Math.round(dur * 30); k++, t += 1 / 30)
+        out.push({ t, pts: squatPose(200 + d, Math.min(1, d / 36)) });   // squatPose(200+drop): deeper = +y
+    };
+    seg(0, 1.2);
+    for (const d of depths) {
+      const N = Math.round(down * 30);
+      for (let k = 1; k <= N; k++) seg(d * k / N, 1 / 30);
+      seg(d, hold);
+      for (let k = N - 1; k >= 0; k--) seg(d * k / N, 1 / 30);
+      seg(0, rest);
+    }
+    return out;
+  }
+  const repFade = analyzeSquat(fadeClip([46, 41, 33, 24]), CFG({ squatProtocol: "normal", bodyweightKg: 60, loadKg: 0 }));
+  const fatFade = repFade.feedback.find(f => f.area === "Fatigue");
+  check("fatigue: a set whose depth fades rep by rep is warned, naming the first fade rep",
+    fatFade && fatFade.level === "warn" && /first fade at rep [2-9]/.test(fatFade.tip), fatFade && fatFade.tip);
+  const repEven = analyzeSquat(clip({ reps: 4, depthPx: 36, down: 0.7, hold: 0.1, rest: 0.7 }), CFG({ squatProtocol: "normal", bodyweightKg: 60, loadKg: 0 }));
+  const fatEven = repEven.feedback.find(f => f.area === "Fatigue");
+  check("fatigue: an even-depth set is graded held — no invented fade",
+    fatEven && fatEven.level === "good", fatEven && fatEven.tip);
+}
+
+/* 18. LOAD HANDLING — the sign fix and the honest rows. Adding load to the SAME
+    measured jump must never lower the score (v0.9.2 penalty raised the target
+    instead of lowering it), the benchmark text must say the target was
+    ADJUSTED and name the load, and a squatted load appears as a self-reported
+    row + context cue that explicitly disclaims the score. */
+{
+  check("loadExpectedAdjust: zero without load, proportional with, capped at 15 cm",
+    loadExpectedAdjust({ bodyweightKg: 60, loadKg: 0 }) === 0 &&
+    Math.abs(loadExpectedAdjust({ bodyweightKg: 60, loadKg: 30 }) - 13.33) < 0.1 &&
+    loadExpectedAdjust({ bodyweightKg: 60, loadKg: 300 }) === 15, "");
+
+  const mkJump = () => {
+    const j = [];
+    for (let t = 0; t < 2.0; t += 1 / 30) j.push({ t, pts: squatPose(200, 0) });
+    for (let t = 2.0; t < 2.5; t += 1 / 30) {
+      const lift = Math.sin(Math.PI * (t - 2.0) / 0.5) * 30;      // whole-body flight
+      j.push({ t, pts: squatPose(200, 0).map(pt => ({ ...pt, y: pt.y - lift })) });
+    }
+    for (let t = 2.5; t < 3.2; t += 1 / 30) j.push({ t, pts: squatPose(200, 0) });
+    return j;
+  };
+  const jBW = analyzeJump(mkJump(), CFG({ bodyweightKg: 60, loadKg: 0, level: "beginner", sport: "general" }));
+  const jLD = analyzeJump(mkJump(), CFG({ bodyweightKg: 60, loadKg: 30, level: "beginner", sport: "general" }));
+  check("load sign fix: 30 kg on the same measured jump never scores WORSE (the bar moves down, not up)",
+    jBW.score !== null && jLD.score >= jBW.score, `bodyweight ${jBW.score} vs loaded ${jLD.score}`);
+  const adjTxt = (jLD.perspective || []).map(p => p.txt).join(" | ");
+  check("load-aware benchmark: the loaded verdict says ADJUSTED and names the 66 lb load",
+    /ADJUSTED for your 66 lb load/.test(adjTxt), adjTxt.slice(0, 220));
+  const bwTxt = (jBW.perspective || []).map(p => p.txt).join(" | ");
+  check("load-aware benchmark: the bodyweight verdict claims no adjustment",
+    !/ADJUSTED/.test(bwTxt), bwTxt.slice(0, 120));
+
+  const repL = analyzeSquat(clip({ reps: 3, depthPx: 36, down: 0.7, hold: 0.1 }),
+    CFG({ squatProtocol: "normal", bodyweightKg: 60, loadKg: 30 }));
+  const loadRow = repL.metrics.find(m => m[0] === "Load (self-reported)");
+  check("squat load row: present, labelled self-reported, quotes %BW and disclaims the score",
+    loadRow && /50% bodyweight/.test(loadRow[2]) && /never moves the form score/.test(loadRow[2]),
+    JSON.stringify(loadRow));
+  check("squat load context: coaching cue appears alongside the row",
+    repL.feedback.some(f => f.area === "Load context" && /50% of bodyweight/.test(f.tip)),
+    JSON.stringify(repL.feedback.filter(f => f.area === "Load context").map(f => f.tip.slice(0, 60))));
+  const repNL = analyzeSquat(clip({ reps: 3, depthPx: 36, down: 0.7, hold: 0.1 }),
+    CFG({ squatProtocol: "normal", bodyweightKg: 60, loadKg: 0 }));
+  check("squat load row: a bodyweight session gets neither row nor context cue",
+    !repNL.metrics.some(m => m[0] === "Load (self-reported)") &&
+    !repNL.feedback.some(f => f.area === "Load context"), "");
+}
+
+/* 19. LANDING ABSORPTION — the metric row exists and reads the knee AFTER
+    touchdown; a post-contact fold past the collapse bound warns (it used to
+    grade "ok"), and a clip that ends airborne reports "not visible" instead of
+    scoring a mid-air pose as a landing. (Full rule matrix: tests/jump.test.mjs.) */
+{
+  const absClip = [];
+  for (let t = 0; t < 2.0; t += 1 / 30) absClip.push({ t, pts: squatPose(200, 0) });
+  for (let t = 2.0; t < 2.5; t += 1 / 30) {
+    const lift = Math.sin(Math.PI * (t - 2.0) / 0.5) * 30;
+    absClip.push({ t, pts: squatPose(200, 0).map(pt => ({ ...pt, y: pt.y - lift })) });
+  }
+  for (let t = 2.5; t < 3.2; t += 1 / 30) absClip.push({ t, pts: squatPose(240, 1) });  // grounded deep fold
+  const repAbs = analyzeJump(absClip, CFG({ bodyweightKg: 60, loadKg: 0, level: "recreational", sport: "basketball" }));
+  const absRow = repAbs.metrics.find(m => m[0] === "Knee absorption after contact");
+  check("absorption row: reports the post-contact knee bend (~80°)",
+    absRow && /^[78]\d°$/.test(absRow[1]), absRow && absRow[1]);
+  check("absorption: a post-contact fold is warned about, not graded ok",
+    repAbs.feedback.some(f => f.area === "Landing" && f.level === "warn" && /collaps/i.test(f.tip)),
+    JSON.stringify(repAbs.feedback.filter(f => f.area === "Landing").map(f => f.level + ":" + f.tip.slice(0, 40))));
+
+  const airClip = [];
+  for (let t = 0; t < 2.0; t += 1 / 30) airClip.push({ t, pts: squatPose(200, 0) });
+  for (let t = 2.0; t < 2.62; t += 1 / 30) {                       // ends mid-flight
+    const lift = Math.sin(Math.PI * (t - 2.0) / 0.7) * 34;
+    airClip.push({ t, pts: squatPose(200, 0).map(pt => ({ ...pt, y: pt.y - lift })) });
+  }
+  const repAir = analyzeJump(airClip, CFG({ bodyweightKg: 60, loadKg: 0, level: "recreational", sport: "basketball" }));
+  const airRow = repAir.metrics.find(m => m[0] === "Knee absorption after contact");
+  check("absorption: a clip ending airborne reports not visible — never a mid-air knee angle",
+    airRow && /^not visible/i.test(airRow[1]), airRow && airRow[1]);
+  check("absorption: and the landing cue says it is not on camera",
+    repAir.feedback.some(f => f.area === "Landing" && /not on camera/i.test(f.tip)),
+    JSON.stringify(repAir.feedback.filter(f => f.area === "Landing").map(f => f.tip.slice(0, 50))));
 }
 
 console.log(fails ? `\n${fails} CHECK(S) FAILED` : "\nall squat checks passed");
