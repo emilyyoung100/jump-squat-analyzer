@@ -210,5 +210,15 @@ check("the drawn surfaces branch on rep.test BEFORE anything calls gradeFor",
 check("the CSV's reps column keeps the COUNTED reps on a rep test",
   /reps: rep\.test \? rep\.test\.count : \(Array\.isArray\(rep\.reps\)/.test(src));
 
+/* ---- v0.9.21: the trial export carries the raw quantities the study plan asks
+   for, and the setup screen tells the truth about camera placement. ---- */
+check("the trial export carries the jump numerics and the per-rep rows, not only printed strings",
+  /numeric: lastReport\.numeric \?\? null/.test(src) && /reps: lastReport\.reps \?\? null/.test(src));
+check("the jump analyzer really attaches the numeric block it advertises",
+  /rep\.numeric = \{ flightDetectedSec/.test(src));
+check("the filming note has a single home in the HTML and the JS rewrites it per tab",
+  /id="filmHint"/.test(html) && /\$\("filmHint"\)\.innerHTML = activeTab/.test(src));
+check("the push-up guidance says floor level, the squat note says views differ - Oliosi, not vibes",
+  /on the floor, straight to the side/.test(src) && /affects squats and push-ups differently/.test(src));
 console.log(fails ? `\n${fails}/${ran} FAILED` : `\n${ran}/${ran} record checks passed`);
 process.exit(fails ? 1 : 0);

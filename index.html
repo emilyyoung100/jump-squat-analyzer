@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>JumpLab — Jump Squat & Push-Up Form Analyzer</title>
-<link rel="stylesheet" href="style.css?v=0.9.20" />
+<link rel="stylesheet" href="style.css?v=0.9.21" />
 </head>
 <body>
 <header>
@@ -64,7 +64,7 @@
         </select>
       </label>
     </div>
-    <p class="note">📷 Film from the <b>side</b>, camera level with the athlete, whole body in frame, steady camera. For game footage, pick clips where the player is large in frame and the camera is steady.</p>
+    <p class="note" id="filmHint">📷 Film from the <b>side</b>, camera level with the athlete, whole body in frame, steady camera. For game footage, pick clips where the player is large in frame and the camera is steady. (This note changes per exercise on purpose — camera position affects the squat and the push-up differently, so one universal setup does not exist.)</p>
   </section>
 
   <!-- ============ CAPTURE ============ -->
@@ -363,9 +363,9 @@
 <footer>
   Estimates come from 2-D video analysis and are coaching-level approximations, not lab-grade force-plate data.
   Camera zoom, panning, occlusion and frame rate reduce accuracy. Not medical advice.
-  <span class="build">build v0.9.20 · 2026-12-15 · scoring rules rules-0.9.6 (declared rep count scopes EVERY sub-score; unreadable-arm depth fallback reads deeper-is-better; ½ and ¼-speed files convert per their labels) · height methods A/B + agreement check, with the closed-form takeoff-clearance correction applied on the Jump tab and deliberately not yet on Burpee · athlete-confirmed takeoff/landing, per-mark ✕ reset · rep tests report a rep COUNT, never a /100 grade · local history + CSV record · raw trial export · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂</span>
+  <span class="build">build v0.9.21 · 2026-12-16 · scoring rules rules-0.9.6 (declared rep count scopes EVERY sub-score; unreadable-arm depth fallback reads deeper-is-better; ½ and ¼-speed files convert per their labels) · height methods A/B + agreement check, with the closed-form takeoff-clearance correction applied on the Jump tab and deliberately not yet on Burpee · athlete-confirmed takeoff/landing, per-mark ✕ reset · rep tests report a rep COUNT, never a /100 grade · local history + CSV record · raw trial export (numeric height block + per-rep rows) · landing knees L/R reported, never scored · per-task filming guidance · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂</span>
 </footer>
 
-<script type="module" src="app.js?v=0.9.20"></script>
+<script type="module" src="app.js?v=0.9.21"></script>
 </body>
 </html>

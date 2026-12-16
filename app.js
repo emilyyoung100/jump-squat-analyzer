@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.20 · 2026-12-15";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.21 · 2026-12-16";              // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -81,6 +81,16 @@ document.querySelectorAll(".tab").forEach(btn => {
     $("burpeeTestRow").classList.toggle("hidden", activeTab !== "burpee");
     $("burpeeRepsRow").classList.toggle("hidden", activeTab !== "burpee");
     $("squatProtocolRow").classList.toggle("hidden", activeTab !== "squat");
+    /* Camera placement measurably changes pose-estimation accuracy, and it changes the
+       squat and the push-up DIFFERENTLY (Oliosi et al., 2026) - so the filming note
+       under the camera select is rewritten per tab instead of one universal tip. */
+    $("filmHint").innerHTML = activeTab === "pushup"
+      ? "\ud83d\udcf7 Put the camera <b>on the floor, straight to the side</b>, level with the body - a phone propped against a shoe works. A camera above floor level looks along the body and flattens exactly the hip sag and elbow depth this tab reads. The squat wants a different spot on purpose: one phone position does not fit both tasks."
+      : activeTab === "squat"
+      ? "\ud83d\udcf7 A <b>side</b> view shows the depth and trunk the protocol grades; a <b>front</b> view shows knee tracking and pelvic level. Camera position affects squats and push-ups differently, so these tabs intentionally ask for different setups."
+      : activeTab === "burpee"
+      ? "\ud83d\udcf7 Side view, far enough back that the <b>whole chain</b> stays in frame - plank to jump landing and back. Camera near the middle height of that range, not the standing height."
+      : "\ud83d\udcf7 Film from the <b>side</b>, camera level with the athlete, whole body in frame, steady camera. For game footage, pick clips where the player is large in frame and the camera is steady.";
     /* A report, a skeleton overlay and a trim window belong to the MODE that made
        them. Carrying a push-up's overlay and numbers under the Jump Squat header
        reads as a bug — and invites reading one mode's results as another's. On a
@@ -1364,8 +1374,25 @@ function analyzeJump(samples, cfg) {
      game footage often crops exactly the phase a cue would be about, and a
      cue about an unseen phase must say OUT OF VIEW instead of guessing. */
   const lP = at(Math.min(n - 1, i1 + 1));
-  const landKnee = avg([ang(lP[LM.L_ANK], lP[LM.L_KNE], lP[LM.L_HIP]), ang(lP[LM.R_ANK], lP[LM.R_KNE], lP[LM.R_HIP])]);
-  const landVis = Math.min(lP[LM.L_KNE].v ?? 1, lP[LM.L_ANK].v ?? 1);
+  /* v0.9.21: per-side knee flexion and the left-right difference. Reported, never scored -
+     the revamp plan’s boundary: landing screening on 2-D video is exploratory measurement.
+     Two honesty rules ride on these numbers. (1) A side is read only when THAT side’s
+     landmarks were visible; the old gate checked only the LEFT leg’s visibility, so a clip
+     where only the right leg was visible printed a confident verdict about an invisible
+     average - fixed here, and pinned by a test that fails if it returns. (2) The L-R
+     difference prints only in a clear frontal view: from the side the two knees overlap in
+     projection, so any difference the camera reports there is an artifact of the view, not
+     of the athlete - frontal-plane measures being the weakest evidence tier that markerless
+     2-D video produces at all (the same ordering the paper’s trust tiers rest on). */
+  const landKneeL = ang(lP[LM.L_ANK], lP[LM.L_KNE], lP[LM.L_HIP]);
+  const landKneeR = ang(lP[LM.R_ANK], lP[LM.R_KNE], lP[LM.R_HIP]);
+  const landKnee = avg([landKneeL, landKneeR]);
+  const landVisL = Math.min(lP[LM.L_KNE].v ?? 1, lP[LM.L_ANK].v ?? 1, lP[LM.L_HIP].v ?? 1);
+  const landVisR = Math.min(lP[LM.R_KNE].v ?? 1, lP[LM.R_ANK].v ?? 1, lP[LM.R_HIP].v ?? 1);
+  const landVis = Math.min(landVisL, landVisR);
+  const landView = cfg.viewDetected && cfg.viewDetected !== "ambiguous" ? cfg.viewDetected : (cfg.view || "side");
+  const landLRok = landView === "front" && landVisL >= 0.5 && landVisR >= 0.5;
+  const landAsymDeg = landLRok ? Math.abs(landKneeL - landKneeR) : null;
   const takeoffVis = Math.min(tP[LM.L_KNE].v ?? 1, tP[LM.L_ANK].v ?? 1, tP[LM.L_HIP].v ?? 1);
   const kneeL = ang(cP[LM.L_ANK], cP[LM.L_KNE], cP[LM.L_HIP]);
   const kneeR = ang(cP[LM.R_ANK], cP[LM.R_KNE], cP[LM.R_HIP]);
@@ -1587,6 +1614,8 @@ function analyzeJump(samples, cfg) {
         ["Est. mean power", `${powerW.toFixed(0)} W`, `${wattsPerKg.toFixed(1)} W/kg · ${showLb(cfg.bodyweightKg)} bodyweight`],
       ] : []),   // both SCALE with the flight time — withheld with it when rejected
       ["Leg symmetry", `${legSym.toFixed(0)}%`, ""],
+      ["Landing knees (L/R)", landVis >= 0.5 ? `${landKneeL.toFixed(0)}\u00b0 / ${landKneeR.toFixed(0)}\u00b0` : "n/a",
+        landVis >= 0.5 ? (landAsymDeg !== null ? `reads ${landAsymDeg.toFixed(0)}\u00b0 apart (L vs R) - recorded, not scored` : `both angles read; the L/R difference needs a front view, this clip reads ${landView}`) : "the landing was not visible"],
       ["Mass used for power", showLb(mass), `body ${showLb(cfg.bodyweightKg)} + load ${showLb(cfg.loadKg)}`],
       ["Load", cfg.loadKg > 0 ? showLb(cfg.loadKg) : showLb(0), rateRPE],
       ["Video frame rate", samplesInfo ? (samplesInfo.source ? `${samplesInfo.source} fps` : "unknown") : "n/a",
@@ -1610,6 +1639,21 @@ function analyzeJump(samples, cfg) {
   /* Task 5 — event times so each cue can link to the frame it is about. */
   const ev = rep.ev = { crouchT: samples[crouch].t, takeoffT: tTakeoff, landT: tLand, apexT: samples[apex].t };
   rep.thrCm = thr * 100;   // the clearance line this height was timed against — stamped into the session record
+  /* The ENG todo asked for the raw quantities behind the score; the export carried them
+     only as printed strings. These are the same numbers, AS numbers - corrected and
+     uncorrected flight intervals, the clearance line, both height estimates - so a
+     rater or a re-analysis never has to re-parse "14.2 in" off a report row. A
+     manual-confirm flight has no clearance line to correct for, so its corrected
+     interval is its detected one, exactly as the height chain treats it. */
+  rep.numeric = { flightDetectedSec: Number.isFinite(tFlight) ? +tFlight.toFixed(4) : null,
+    flightCorrectedSec: (s => Number.isFinite(s) ? +s.toFixed(4) : null)(manualConfirm ? tFlight : correctedFlightSec(tFlight, thr)),
+    clearanceM: Number.isFinite(thr) ? +thr.toFixed(4) : null,
+    heightFlightCorrectedM: Number.isFinite(hFromFlight) ? +hFromFlight.toFixed(4) : null,
+    heightFlightUncorrectedM: Number.isFinite(hDet) ? +hDet.toFixed(4) : null,
+    heightDisplacementM: Number.isFinite(hipRise) ? +hipRise.toFixed(4) : null,
+    jumpCm: Number.isFinite(jumpCm) ? +jumpCm.toFixed(1) : null,
+    landingAsymDeg: landAsymDeg === null ? null : +landAsymDeg.toFixed(1),
+    manualConfirmed: !!manualConfirm };
   if (plantT !== null) ev.plantT = plantT;   // confirmed final plant — HUD/clip/PDF marker
   rep.manualUsed = manualConfirm ? { plantT, takeoffT: tTakeoff, landT: tLand } : null;
   if (!heightTrusted) {
@@ -1624,7 +1668,7 @@ function analyzeJump(samples, cfg) {
   }
   rep.feedback = jumpFeedback(subs, { knee, depthCm, leanTakeoff, headTilt, stanceCm, shW,
     armL, armR, armSym, armOverHead, extHip, extKnee, jumpCm, levelExp, cfg, legSym, cfg_sport: cfg.sport,
-    heightTrusted, ev, flightValid, manualConfirm, plantT, landKnee, landVis, takeoffVis });
+    heightTrusted, ev, flightValid, manualConfirm, plantT, landKnee, landKneeL, landKneeR, landAsymDeg, landVis, landVisL, landVisR, takeoffVis });
   /* Task 2: when the two height methods disagree, make it an inspectable cue,
      not a footnote — ▶ jumps to takeoff so the user can verify the event frames. */
   if (!flightValid && hipRise > 0.02 && hFromFlight > 0.01 && !agrees)
@@ -1720,7 +1764,7 @@ function jumpFeedback(s, m) {
   else add("good", "Extension", `Clean triple extension (hip/knee ${m.extHip.toFixed(0)}/${m.extKnee.toFixed(0)}°) — you used the whole body, not just the quads.`);
 
   // symmetry
-  if (m.legSym < 80) add("warn", "Symmetry", `Legs pushed unevenly (${m.legSym.toFixed(0)}% symmetry). With single-camera video the near leg reads higher, so re-test from the other side before worrying — but if it repeats, add split squats and single-leg calf raises; takeoff asymmetry is a top predictor of landing injuries in ${m.cfg_sport === "general" ? "sport" : m.cfg_sport}.`);
+  if (m.legSym < 80) add("warn", "Symmetry", `Legs pushed unevenly (${m.legSym.toFixed(0)}% symmetry). With single-camera video the near leg reads higher, so re-test from the other side before worrying — but if it repeats, add split squats and single-leg calf raises; a gap that survives a re-test from both sides of the camera is worth coaching around, not panicking about.`);
 
   // height context by level — only when the height is actually trustworthy
   if (!m.heightTrusted) {
@@ -1741,8 +1785,8 @@ function jumpFeedback(s, m) {
       else if (stepT < 0.07) add("warn", "Plant & penultimate step", `Only ${(stepT * 1000).toFixed(0)} ms between your plant mark and takeoff — either the plant mark sits a frame or two late, or the final step collapsed into the takeoff. Scrub a few frames earlier for first contact; a normal final step spends ~100–200 ms on the ground.`);
       else add("good", "Plant & penultimate step", `Final contact to takeoff: ${(stepT * 1000).toFixed(0)} ms — a quick, springy plant, which is exactly what converts the approach run into height. Keep the last step shorter and faster than the steps before it.`);
     } else add("info", "Plant & penultimate step", `Approach rhythm is the biggest single lever on a ${m.cfg_sport === "volleyball" ? "spike/block" : m.cfg_sport === "basketball" ? "layup/block" : "header"} jump: the last two steps drop the hips behind the takeoff leg and shorten ground contact (final plant ~100–200 ms). Mark the FINAL PLANT frame in the Review-the-frames panel and press Analyze again, and this cue becomes a measurement of your frames.`);
-    if ((m.landVis ?? 1) < 0.5) add("info", "Landing", "Out of view: the landing was cropped, obscured, or off the camera's zoom by the time the athlete came down — nothing about it can honestly be measured from this clip.");
-    else if (m.landKnee > 150) add("warn", "Landing", `Landing read nearly stiff-legged (knee ~${m.landKnee.toFixed(0)}°). That stacks the landing force on the joints: land toe-to-heel with soft knees (~120–140°), hips back, chest over the knees. This is the biggest injury lever in approach jumping${sp}`);
+    if ((m.landAsymDeg ?? null) !== null) add("info", "Landing", `Landing knees read ${m.landKneeL.toFixed(0)}\u00b0 (left) vs ${m.landKneeR.toFixed(0)}\u00b0 (right) - a ${m.landAsymDeg.toFixed(0)}\u00b0 difference from a single front camera. Shown as measurement only: not scored, no risk prediction, and the far leg can read stiffer than it is.`); if ((m.landVis ?? 1) < 0.5) add("info", "Landing", "Out of view: the landing was cropped, obscured, or off the camera's zoom by the time the athlete came down — nothing about it can honestly be measured from this clip.");
+    else if (m.landKnee > 150) add("warn", "Landing", `Landing read nearly stiff-legged (knee ~${m.landKnee.toFixed(0)}°). That stacks the landing force on the joints: land toe-to-heel with soft knees (~120–140°), hips back, chest over the knees — knees that bend are what a landing is absorbed by${sp}`);
     else if (m.landKnee >= 100) add("good", "Landing", `Soft landing read (knee ~${m.landKnee.toFixed(0)}°): the legs absorbed the drop instead of the ankles and back. Keep knees over toes and resist a knock-knee collapse${sp}`);
     else add("ok", "Landing", `The landing collapsed deep (knee ~${m.landKnee.toFixed(0)}°). Absorb over ~0.2 s on a bent but controlled knee — if the knees fold past the point shown here, land the next rep taller${sp}`);
   }
@@ -1951,7 +1995,7 @@ function analyzeSquat(samples, cfg) {
     if (pelvDrop > 2) add(protocol === "single" ? "bad" : "warn", "Pelvic level", `Pelvis dropped ${showIn(pelvDrop, 1)} side to side at the bottom${protocol === "single"
       ? " — on a single-leg squat this IS the primary fault: the glute medius is losing the stance hip. Shallow the range until the pelvis stays level, then rebuild depth."
       : " — a hip hiker. Spread the floor through both feet and check left-vs-right foot pressure."}.`, bottomT);
-    else add("good", "Pelvic level", `Pelvis stayed level (±${showIn(pelvDrop, 1)}) — strong frontal-plane control.`, bottomT);
+    else add("ok", "Pelvic level", `Pelvis read level within ±${showIn(pelvDrop, 1)} in this view - frontal-plane measures are the weakest tier 2-D video produces, so this is shown as measurement, not a verdict.`, bottomT);
     if (lean > 18) add("warn", "Trunk", `Lateral trunk lean ${lean.toFixed(0)}° off vertical — a sideways shift usually unloading one side. Eyes forward, brace 360°, weight between the feet.`, bottomT);
   } else {
     if (lean > 55) add("bad", "Trunk", `${lean.toFixed(0)}° of forward lean past the useful range — the hips rose faster than the chest. Lead with the chest and drive the knees out.`, bottomT);
@@ -2947,7 +2991,7 @@ function analyzePushUp(samples, cfg) {
       ["Rep tempo", Number.isFinite(tempo) ? `${tempo.toFixed(2)} s/rep` : "n/a", ""],
       ["Hand vs shoulder", pct(handOff), "front-view only — see note"],
       ["Est. total work", `${(totalWork / 1000).toFixed(2)} kJ`,
-        `${(totalWork / 1000 / Math.max(minutes, .01) / 60).toFixed(2)} W avg · the one quantity that needs the stature scale`]
+        `${(totalWork / 1000 / Math.max(minutes, .01) / 60).toFixed(2)} W avg · the one quantity that needs the stature scale, and a supported-mass fraction from the push-up literature (${Math.round(supportFrac * 100)}% of body weight) - derived work, not measured force`]
     ]
   };
   rep.perspective = pushPerspective(geom.length, depthMed, cfg, measured, rule, armReadable);
@@ -3203,7 +3247,7 @@ const RULES_VERSION = "rules-0.9.6";
    so it cannot go stale again. */
 {
   const buildLine = document.querySelector("footer .build");
-  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} (declared rep count scopes EVERY sub-score; unreadable-arm depth fallback reads deeper-is-better; ½ and ¼-speed files convert per their labels) · height methods A/B + agreement check, with the closed-form takeoff-clearance correction applied on the Jump tab and deliberately not yet on Burpee · athlete-confirmed takeoff/landing, per-mark ✕ reset · rep tests report a rep COUNT, never a /100 grade · local history + CSV record · raw trial export · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂`;
+  if (buildLine) buildLine.textContent = `build v${APP_VERSION.split(" · ")[0]} · ${APP_VERSION.split(" · ")[1] || ""} · scoring rules ${RULES_VERSION} (declared rep count scopes EVERY sub-score; unreadable-arm depth fallback reads deeper-is-better; ½ and ¼-speed files convert per their labels) · height methods A/B + agreement check, with the closed-form takeoff-clearance correction applied on the Jump tab and deliberately not yet on Burpee · athlete-confirmed takeoff/landing, per-mark ✕ reset · rep tests report a rep COUNT, never a /100 grade · local history + CSV record · raw trial export (numeric height block + per-rep rows) · landing knees L/R reported, never scored · per-task filming guidance · failure ledger · track time recorded · sampling to 240 fps · auto-trim ✂`;
 }
 
 /* A deliberately COARSE device/browser tag. The verification plan asks for the same
@@ -3522,6 +3566,8 @@ $("trialBtn").onclick = () => {
       eventFrames: lastReport.ev ?? null,
       clearanceLineCm: lastReport.thrCm ?? null,
       manualMarks: lastCfg?.manual ?? null,
+      numeric: lastReport.numeric ?? null,
+      reps: lastReport.reps ?? null,
       metrics: (lastReport.metrics ?? []).map(([k, v]) => ({ k, v })),
       feedback: (lastReport.feedback ?? []).map(f => ({ level: f.level, area: f.area, t: f.t, tip: f.tip })),
       qualityGate: lastReport.gate ? { view: lastReport.gate.view, blockers: lastReport.gate.blockers, warns: lastReport.gate.warns, unavailable: lastReport.gate.unavailable } : null,

@@ -266,5 +266,95 @@ const cue = (rep, area) => rep.feedback.filter(f => f.area === area);
     "the builder divides by the option again — slow-motion clips would score TALLER");
 }
 
+/* ---- 9 · Landing knees L/R (v0.9.21, revamp-plan boundary): reported,
+   NEVER scored. Each side is only read when THAT side's landmarks were visible —
+   the pre-0.9.21 gate checked only the LEFT leg, and rig C below is the canary
+   that fails if it ever returns. The L-R difference is only read from a clear
+   front view: from the side both knees overlap in projection. Variants ride on
+   EVERY frame here, so wherever the analyzer calls touchdown, the frame is ready. */
+{
+  const poseV = (hipY, lift, o = {}) => {
+    const p = pose(hipY, lift, 0);
+    const kneeY = (hipY + (280 - lift)) / 2;
+    if (o.bendR) p[LM.R_KNE] = P(102 + o.bendR, kneeY);
+    if (o.visR != null) { p[LM.R_KNE] = P(102 + (o.bendR || 0), kneeY, o.visR); p[LM.R_ANK].v = o.visR; p[LM.R_HIP].v = o.visR; }
+    return p;
+  };
+  /* A drifting-floor broadcast clip: feet near the floor line, hips barely moving —
+     no flight validates, but the landing row and the L/R measurement still compute. */
+  const landClip = (o = {}) => {
+    const out = [];
+    for (let t = 0; t < 3.0; t += 1 / 30)
+      out.push({ t, pts: (t > 0.5 && t < 2.3) ? poseV(190, 60, o) : poseV(200, 0, o) });
+    return out;
+  };
+  /* A real jump: dip, airborne 0.4 s with a hip rise that matches the flight-time
+     height, and a touchdown — the rig the numeric block is asserted against. */
+  const realClip = (o = {}) => {
+    const out = [];
+    for (let t = 0; t < 3.0; t += 1 / 30) {
+      let f;
+      if (t < 0.45) f = poseV(200, 0, o);
+      else if (t < 0.58) f = poseV(215, 0, o);
+      else if (t < 1.0) f = poseV(172, 140, o);
+      else f = poseV(200, 0, o);
+      out.push({ t, pts: f });
+    }
+    return out;
+  };
+  const FRONT = () => ({ ...CFG("basketball"), view: "front" });
+
+  const sym = analyzeJump(landClip(), FRONT());
+  const rowSym = metric(sym, "Landing knees (L/R)");
+  check("landing row: a front-view symmetric landing prints BOTH knees",
+    !!rowSym && rowSym[1] === "180\u00b0 / 180\u00b0", rowSym && rowSym[1]);
+  check("landing row: the difference is stated as recorded, not scored",
+    !!rowSym && /apart .* recorded, not scored/.test(rowSym[2]), rowSym && rowSym[2]);
+  check("landing numeric: a symmetric landing measures a zero difference",
+    !!sym.numeric && sym.numeric.landingAsymDeg === 0, sym.numeric && String(sym.numeric.landingAsymDeg));
+
+  const asym = analyzeJump(landClip({ bendR: 20 }), FRONT());
+  const rowAsym = metric(asym, "Landing knees (L/R)");
+  check("landing row: a stiff right leg reads a real difference, both sides named",
+    !!rowAsym && rowAsym[1].split(" / ")[0] === "180\u00b0"
+    && +rowAsym[1].split(" / ")[1].replace("\u00b0", "") > 60 && +rowAsym[1].split(" / ")[1].replace("\u00b0", "") < 110,
+    rowAsym && rowAsym[1]);
+  check("landing numeric: the difference is a number a rater can import, not a string",
+    !!asym.numeric && asym.numeric.landingAsymDeg > 60 && asym.numeric.landingAsymDeg < 140,
+    asym.numeric && String(asym.numeric.landingAsymDeg));
+  check("landing cue: the difference says measurement-only and disclaims risk",
+    asym.feedback.some(f => f.area === "Landing" && /not scored/.test(f.tip) && /no risk prediction/.test(f.tip)));
+  check("landing: no injury or screening claim anywhere on either report",
+    !/injur|screening|predictor/i.test(JSON.stringify(asym)) && !/injur|screening|predictor/i.test(JSON.stringify(sym)));
+
+  /* rig C — the landVis canary: only the RIGHT leg is visible at touchdown.
+     The old left-only gate called that measurable and printed a verdict. */
+  const occl = analyzeJump(landClip({ visR: 0.3 }), FRONT());
+  const rowOccl = metric(occl, "Landing knees (L/R)");
+  check("landing row: an occluded side prints n/a, not an average of a leg the camera never saw",
+    !!rowOccl && rowOccl[1] === "n/a" && /not visible/.test(rowOccl[2]), rowOccl && JSON.stringify(rowOccl));
+  check("landing: with one leg invisible the report owns the blindness — no verdict on the unseen average",
+    !/Soft landing|stiff-legged|collapsed deep/.test(JSON.stringify(occl.feedback)));
+
+  const sideRep = analyzeJump(landClip({ bendR: 20 }), CFG("general"));
+  const rowSide = metric(sideRep, "Landing knees (L/R)");
+  check("landing row: angles read from a side view, but the L/R difference is withheld",
+    !!rowSide && /needs a front view/.test(rowSide[2]) && rowSide[1] !== "n/a", rowSide && JSON.stringify(rowSide));
+  check("landing numeric: side view stores NO difference rather than a projection artifact",
+    !!sideRep.numeric && sideRep.numeric.landingAsymDeg === null,
+    sideRep.numeric && String(sideRep.numeric.landingAsymDeg));
+
+  const real = analyzeJump(realClip(), FRONT());
+  const num = real.numeric || {};
+  check("numeric block: flight interval, clearance line and BOTH heights ship as numbers",
+    num.flightDetectedSec > 0 && num.clearanceM > 0 && Number.isFinite(num.heightDisplacementM)
+    && num.flightCorrectedSec >= num.flightDetectedSec
+    && num.heightFlightCorrectedM >= num.heightFlightUncorrectedM
+    && num.manualConfirmed === false,
+    JSON.stringify(num));
+  check("the injury-prediction sentence never returns",
+    !/predictor of landing injuries/.test(src));
+}
+
 console.log(fails ? `\n${fails} sport-mode check(s) FAILED` : "\nall sport-mode checks passed");
 process.exit(fails ? 1 : 0);

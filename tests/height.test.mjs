@@ -152,7 +152,7 @@ check("the stray-flight call site is marked, so the deferred half cannot quietly
 check("the Burpee tab still shares the ONE threshold and the ONE height function",
   /flightThrM\(cfg\.heightCm\)/.test(burpCode) && /flightHeightM\(/.test(burpCode));
 check("applying a scoring-relevant correction moved the rules stamp, so old histories do not mix",
-  /const RULES_VERSION = "rules-0\.9\.6"/.test(src) && /const APP_VERSION = "0\.9\.20/.test(src));
+  /const RULES_VERSION = "rules-0\.9\.6"/.test(src) && /const APP_VERSION = "0\.9\.2[12]/.test(src));
 
 console.log(fails ? `\n${fails}/${ran} FAILED` : `\n${ran}/${ran} flight-model checks passed`);
 process.exit(fails ? 1 : 0);
