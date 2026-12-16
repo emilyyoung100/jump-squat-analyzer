@@ -13,7 +13,7 @@ Units in the UI are US customary (lb, ft/in, inches); all physics is computed in
 ### Jump squat / game footage mode
 | Metric | How |
 |---|---|
-| Vertical jump height (cm) | flight-time method (`h = g·t²/8`) — timing, not pixels. Your entered height sets only the foot-clearance line that starts and stops the clock: 4.5% of stature, never below 5 cm |
+| Vertical jump height (cm) | flight-time method (`h = g·t²/8`) — timing, not pixels. Your entered height sets only the foot-clearance line that starts and stops the clock: 4.5% of stature, never below 5 cm. The clock starts when the feet cross that line, not at floor contact, so the graded Jump height adds the closed-form ends back — `T = √(t² + 8c/g)`, which under the model costs exactly the clearance, whatever the jump size or frame rate. The uncorrected figure is printed beside it, athlete-confirmed timings are never corrected, and the Burpee tab deliberately still reports the figure without applying it (see its clearance row) |
 | Takeoff velocity, mean power (W, W/kg) | from flight time + your bodyweight **and external load** |
 | Countermovement depth & squat angle | knee/hip angle at the bottom of the dip |
 | Foot position | stance width vs shoulder width (toe-out noted as camera-limited) |
@@ -234,8 +234,9 @@ rather than asserted (as of this build it contains the pose model's runtime and 
 are `findwindow` (the rep-window finder against synthetic clips:
 a jump with a walk-in, push-up triples, a static clip, an all-rep clip, game footage, a small hop,
 landmark jitter, rising onto the toes), `height` (one gravity and one flight-height formula at every
-call site, and the clearance line as an identity that can be checked rather than a correction that
-adds itself to the score), `squat`, `pushup` (measuring one side rather than averaging sides, lengths
+call site, and the takeoff-clearance correction as an exact identity (`T = √(t² + 8c/g)`, costing
+one clearance) that is applied on the Jump tab, opted out of on athlete-confirmed frames, and
+reported-with-a-reason rather than applied on the Burpee tab), `squat`, `pushup` (measuring one side rather than averaging sides, lengths
 as body-length ratios, the sag/pike chord offset, and the pass rule shown beside the verdict),
 `burpee` (chain detection, the percentile floor line, the A/B agreement gate, what a declared rep
 count does and does not scope, and when a truncated clip may call its count a floor), `curve` (the

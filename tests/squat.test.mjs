@@ -28,7 +28,7 @@ const LM = {
 };
 
 const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB|GRAV|flightThrM)\b/;
-const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)", "function flightHeightM(tFlightSec)", "function clearanceBiasM(thrM, tFlightSec)", "function subFrameEdge(samples, trace, a, b, level)",
+const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)", "function flightHeightM(tFlightSec)", "function correctedFlightSec(tDetSec, clearanceM)", "function clearanceBiasM(thrM, tFlightSec)", "function subFrameEdge(samples, trace, a, b, level)",
              "function bodyScale(samples, heightCm)", "function ramp(x, pts)",
              "function analyzeSquat(samples, cfg)", "function analyzeBurpee(samples, cfg)", "function standLineOf(vals, nearAir, fallback = NaN)",
              "function analyzeJump(samples, cfg)", "function jumpFeedback(s, m)", "function jumpPerspective(cm, cfg, bench, levelExp)",
@@ -280,11 +280,11 @@ check("burpee: flight gives a real jump height", repBp.metrics[5][1].includes("i
    function, so it has to disclose the same bias — a mode that stayed silent about it
    would be the two-modes-disagreeing bug wearing a different hat. */
 const bpClr = repBp.metrics.find(m => m[0] === "Takeoff clearance line");
-check("burpee: discloses the same clearance bias as the Jump tab",
-  bpClr && /above the floor line · this height is LOW by up to \d+(\.\d+)? in/.test(bpClr[1]), bpClr?.[1]);
-check("burpee: says the model is the Jump tab's and is not applied",
-  bpClr && /identical model to the Jump tab/.test(bpClr[2]) && /Reported, deliberately not applied/.test(bpClr[2]));
-check("burpee: score in range", repBp.score >= 0 && repBp.score <= 100, repBp.score);
+check("burpee: discloses the same clearance question as the Jump tab, and says plainly it is NOT applied here",
+  bpClr && /above the floor line · \+[\d.]+ in NOT applied here — the heights above read low by that much/.test(bpClr[1]), bpClr?.[1]);
+check("burpee: names the two calibrations the deferral waits on, and that the two tabs are different rulers",
+  bpClr && /agreement gate/.test(bpClr[2]) && /inch ramp anchors/.test(bpClr[2]) && /different rulers/.test(bpClr[2]),
+  bpClr?.[2]?.slice(0, 110));check("burpee: score in range", repBp.score >= 0 && repBp.score <= 100, repBp.score);
 check("burpee: position row says standard when toes are on the floor",
   repBp.metrics[1][1] === "Standard (toes)", repBp.metrics[1][1]);
 /* The graph yardstick has to ship with the report: floor-referenced hip height, the
@@ -389,17 +389,17 @@ const subFrameEdge = new Function('"use strict";' + grab("function subFrameEdge(
       jr.reps.length >= 1, jr.metrics.filter(m => m[0].startsWith("Height")).map(m => m[1]).join(" / "));
     check("jump smoke: score in range", jr.score >= 0 && jr.score <= 100, jr.score);
     /* Task 1's clearance disclosure, on the path that actually measured a flight —
-       the row must carry real numbers and must not have leaked into the score. */
+       the row must carry real numbers, and the height it names must BE the graded one. */
     const clrRow = jr.metrics.find(m => m[0] === "Takeoff clearance line");
     check("clearance row prints the line it timed from, in the athlete's units",
       clrRow && /\d+(\.\d+)? cm above the floor line/.test(clrRow[1]), clrRow?.[1]);
-    check("clearance row states the size and direction of the bias, as a bound",
-      clrRow && /height is LOW by up to \d+(\.\d+)? in/.test(clrRow[1]), clrRow?.[1]);
-    check("clearance row names its model and refuses to apply it",
-      clrRow && /corrected minus uncorrected ≈ the clearance/.test(clrRow[2]) && /Reported, deliberately not applied/.test(clrRow[2]));
-    check("clearance row admits its own direction of error",
-      clrRow && /Upper bound:/.test(clrRow[2]) && /ms is uncounted at each end/.test(clrRow[2]));
-    check("the disclosure never moves the graded height — Height A and the score agree",
+        check("clearance row applies the correction and prints the uncorrected height beside it",
+      clrRow && /\+[\d.]+ in APPLIED \(uncorrected height would be [\d.]+ in\)/.test(clrRow[1]), clrRow?.[1]);
+    check("clearance row shows the closed form and the time it puts back at each end",
+      clrRow && /T = √\(t² \+ 8c\/g\) puts back about \d+ ms at each end/.test(clrRow[2]), clrRow?.[2]?.slice(0, 90));
+    check("clearance row admits its own direction of error: any residue over-shoots, hip rise is the guard",
+      clrRow && /slight OVER-correction/.test(clrRow[2]) && /Height A\/B check is the guard/.test(clrRow[2]));
+check("the height the disclosure shows IS the graded height - Height A and the score agree",
       jr.metrics.find(m => m[0] === "Height A — flight time")?.[1] === jr.metrics.find(m => m[0] === "Jump height (scored)")?.[1],
       jr.metrics.filter(m => /Height A|scored/.test(m[0])).map(m => m[1]).join(" vs "));
     check("and it is not the only disclosure the report makes", jr.metrics.length >= 8, jr.metrics.length);

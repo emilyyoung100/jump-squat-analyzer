@@ -7,7 +7,7 @@
      · the bottom is the extremum of smoothed SHOULDER height;
      · two alignment measures: the BREAK angle at the hip (straight = 0) and the
        signed CHORD OFFSET, positive downward, which is what separates a sag from a pike;
-     · the pass rule = extension gate + bottom elbow limit + three chord-offset limits,
+     · the pass rule = extension gate + bottom elbow limit + the two SIGNED body-line gates (no unsigned chord limit — with |chord| equal to whichever of sag/pike is non-zero, a limit above the signed pair can never bind: audit finding E1),
        and the break angle does NOT enter the rule (it enters smoothness only, with a
        10° allowance); the rule is shown beside the result so the verdict is auditable.
    Same honest bridge as the other tests: the shipped functions are lifted out of
@@ -158,9 +158,11 @@ check("clean set: no push-up LENGTH is reported in inches or centimetres",
 
 /* ── the pass rule, as the manuscript states it, displayed beside the result ── */
 check("rule: the manuscript's own numbers are the ones used",
-  clean.rule.topGate === 145 && clean.rule.bottomLimit === 105 && clean.rule.chordMax === 16 &&
+  clean.rule.topGate === 145 && clean.rule.bottomLimit === 105 && clean.rule.chordMax === undefined &&
   clean.rule.sagMax === 14 && clean.rule.pikeMax === 14 && clean.rule.breakAllow === 10,
   JSON.stringify(clean.rule));
+check("rule: no unsigned chord limit exists to be audited (E1 - it could never bind before the signed pair)",
+  clean.rule.chordMax === undefined && !/chordMax/.test(JSON.stringify(clean.rule)), JSON.stringify(clean.rule));
 check("rule: shown to the user (an auditable pass criterion)",
   (clean.perspective || []).some(r => /145/.test(r.txt) && /105/.test(r.txt) && /14/.test(r.txt)),
   JSON.stringify((clean.perspective || []).map(r => r.txt.slice(0, 70))));
