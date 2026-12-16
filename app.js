@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.4 · 2026-12-15";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.5 · 2026-12-16";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -2604,8 +2604,15 @@ function analyzePushUp(samples, cfg) {
   const pct = v => (v * 100).toFixed(1) + "% of body length";
   const done = geom.filter(g => g.compliant).length;
   const supportFrac = measured === "knee" ? 0.55 : 0.72;
-  const travelM = Number.isFinite(medDrop) ? medDrop * Lpx / ppm : 0.65;
-  const totalWork = geom.length * cfg.bodyweightKg * GRAV * supportFrac * travelM;
+  /* Work needs a DISTANCE. The old fallback was a MADE-UP 0.65 m of travel: a
+     clip whose shoulder never measurably descends got confident joules printed
+     directly under a depth row that honestly said n/a. Now travel comes from the
+     measured descent or the row withholds. The count is the reps whose descent
+     was measured, not every rep the detector waved at, and the row SAYS which. */
+  const workReps = geom.filter(g => Number.isFinite(g.dropBody)).length;
+  const travelM = Number.isFinite(medDrop) ? medDrop * Lpx / ppm : null;
+  const totalWork = travelM === null || workReps === 0 ? null
+    : workReps * cfg.bodyweightKg * GRAV * supportFrac * travelM;
   const minutes = (samples.at(-1).t - samples[0].t) * kT / 60;
   const handOff = med(samples.map(s => (mid(s.pts[LM.L_WRI], s.pts[LM.R_WRI]).x - shoMid(s).x) / Lpx));
 
@@ -2653,8 +2660,9 @@ function analyzePushUp(samples, cfg) {
         : "NOT MEASURED \u2014 the second arm is not readable in this clip, and a difference between a real arm and an unmeasured one is not a measurement. Its weight goes back into the other five sub-scores"],
       ["Rep tempo", Number.isFinite(tempo) ? `${tempo.toFixed(2)} s/rep` : "n/a", ""],
       ["Hand vs shoulder", pct(handOff), "front-view only — see note"],
-      ["Est. total work", `${(totalWork / 1000).toFixed(2)} kJ`,
-        `${(totalWork / 1000 / Math.max(minutes, .01) / 60).toFixed(2)} W avg · the one quantity that needs the stature scale`]
+      ["Est. total work", totalWork === null ? "n/a" : `${(totalWork / 1000).toFixed(2)} kJ`,
+        totalWork === null ? "withheld — the shoulder never measurably descends in this clip, so there is no travel distance to do work over; a guessed distance would print guessed joules"
+          : `${Math.round(totalWork / (Math.max(minutes, .01) * 60))} W avg · over ${workReps}${workReps < geom.length ? ` of ${geom.length} detected` : ""} rep${workReps === 1 ? "" : "s"} whose descent was measured${workReps === 1 ? " — one repetition carries the whole figure" : ""} · the one quantity that needs the stature scale`]
     ]
   };
   rep.perspective = pushPerspective(geom.length, depthMed, cfg, measured, rule, armReadable);

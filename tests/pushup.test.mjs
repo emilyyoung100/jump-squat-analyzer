@@ -430,5 +430,33 @@ check("measures: the shoulder really came down about a fifth of a body length",
     !/Auto-trim kept only/.test(msgCut2) && /only landmarked/.test(msgCut2), msgCut2.slice(0, 130));
 }
 
+/* ---- v0.9.5 · the work row: watts are watts, travel is measured, the count is ----
+   evidence. The old row divided watts by 1000 (kJ/min/60 = kW, labelled W — a
+   60 W set printed “0.06 W avg” with no test anywhere to notice), counted every
+   detected rep at the median travel, and when the shoulder descent was unreadable it
+   fell back to a MADE-UP 0.65 m of travel — confident joules under a depth row that
+   said n/a. All three are pinned below. */
+{
+  const durOf = (c) => c.at(-1).t - c[0].t;
+  const clip4 = pushClip(4);
+  const row4 = analyzePushUp(clip4, CFG({})).metrics.find(m => m[0] === "Est. total work");
+  const kj = row4 ? +String(row4[1]).replace(" kJ", "") : NaN;
+  const wPrinted = row4 ? +(String(row4[2]).match(/(\d+) W avg/) || [])[1] : NaN;
+  check("work: the printed watts equal the printed kJ over the clip seconds (was: kW labelled W)",
+    Math.abs(wPrinted - kj * 1000 / durOf(clip4)) <= 2.5,
+    `${wPrinted} W vs ${kj} kJ / ${durOf(clip4).toFixed(1)} s`);
+  check("work: the row states the rep count its average stands on",
+    !!row4 && /over \d+ reps whose descent was measured/.test(row4[2]), row4 && row4[2].slice(0, 90));
+  const row1 = analyzePushUp(pushClip(1), CFG({})).metrics.find(m => m[0] === "Est. total work");
+  check("work: a one-rep set says one repetition carries the whole figure",
+    !!row1 && row1[2].includes("one repetition carries the whole figure") && /over 1 rep /.test(row1[2]),
+    row1 && row1[2].slice(0, 90));
+  const pushCode = grab("function analyzePushUp(");
+  check("work: the made-up 0.65 m travel distance never returns",
+    !/: 0\.65;/.test(pushCode) && !/totalWork \/ 1000 \/ Math\.max/.test(pushCode));
+  check("work: no measurable descent means n/a, not joules off a guessed distance",
+    /travelM = Number\.isFinite\(medDrop\)[^;]*null/.test(pushCode)
+    && pushCode.includes('totalWork === null ? "n/a"'));
+}
 console.log(failed ? `\n${failed} push-up check(s) FAILED` : "\nall push-up checks passed");
 process.exit(failed ? 1 : 0);
