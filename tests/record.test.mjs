@@ -69,7 +69,7 @@ check("the rule set has a version of its own, apart from the app build",
 /* provDiffs is always called (current, older) so it quotes "then → now", the order
    every diff in the app is displayed in. A reversed diff would read as a future setup. */
 check("a scoring-rule change reads as a setup change, quoted then → now",
-  /^scoring rules: rules-0\.8 → rules-0\.9$/.test((provDiffs(PROV, { ...PROV, rules: "rules-0.8" })[0] || "")),
+  (provDiffs(PROV, { ...PROV, rules: "rules-0.8" })[0] || "") === `scoring rules: rules-0.8 → ${RULES_VERSION}`,
   provDiffs(PROV, { ...PROV, rules: "rules-0.8" })[0]);
 check("the device shows up, so cross-browser runs stop comparing as equivalents",
   provDiffs(PROV, { ...PROV, device: "Safari/iOS" }).some(d => /^device & browser: /.test(d)));

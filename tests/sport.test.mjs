@@ -28,9 +28,9 @@ const LM = {
   L_HEE: 29, R_HEE: 30, L_FOO: 31, R_FOO: 32
 };
 const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB|GRAV|flightThrM)\b/;
-const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)", "function flightHeightM(tFlightSec)", "function clearanceBiasM(thrM, tFlightSec)",
+const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)", "function flightHeightM(tFlightSec)", "function correctedFlightSec(tDetSec, clearanceM)", "function clearanceBiasM(thrM, tFlightSec)",
              "function subFrameEdge(samples, trace, a, b, level)", "function bodyScale(samples, heightCm)",
-             "function ramp(x, pts)", "function analyzeJump(samples, cfg)",
+             "function ramp(x, pts)", "function loadExpectedAdjust(cfg)", "function formDrift(vals, opts)", "function analyzeJump(samples, cfg)",
              "function jumpFeedback(s, m)", "function jumpPerspective(cm, cfg, bench, levelExp)"];
 const body = [
   ...src.split("\n").filter(l => CONSTANTS.test(l)),

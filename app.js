@@ -8,7 +8,7 @@ import { PoseLandmarker, FilesetResolver } from
 const CDN_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 const MODEL_NAME = "pose_landmarker_full";           // provenance stamped into sessions & PDF
-const APP_VERSION = "0.9.3 · 2026-12-14";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
+const APP_VERSION = "0.9.4 · 2026-12-15";               // bump when the PROGRAM changes; a threshold/weight/band change bumps RULES_VERSION below
 /* Move the ?v= on style.css and app.js in index.html with this number: it is the only thing
    standing between a deploy and a browser running the previous release out of its cache. */
 
@@ -1120,26 +1120,36 @@ const flightThrM = heightCm => Math.max(0.05, 0.045 * (heightCm / 100));
 function flightHeightM(tFlightSec) {
   return Number.isFinite(tFlightSec) && tFlightSec > 0 ? GRAV * tFlightSec * tFlightSec / 8 : null;
 }
-/* What the clearance line costs, which is the manuscript's "clearance correction"
-   question. The clock starts when the feet clear the line and stops when they fall back
-   through it, so the true flight is longer than the timed one by roughly the time it
-   takes to cross that line at each end. With v₀ = g·t/2 and Δ ≈ clearance/v₀:
-       h(t + 2Δ) − h(t) = v₀·Δ + g·Δ²/2 = clr·(1 + 2·clr/(g·t²))  ≥ one clearance
-   The workbook's acceptance check — corrected minus uncorrected equals the clearance
-   under the model assumptions — is exactly this identity, so it is computed, printed
-   next to the height, and unit-tested. Read it as an UPPER bound and as a warning: the
-   model assumes the foot crosses the line at the centre-of-mass takeoff speed, while a
-   foot that swings and rotates after toe-off crosses it faster, so the real gap is
-   smaller; the figure grows as flights get short and athletes get tall, and on a small
-   jump it can exceed the height itself — which is the honest signal that the flight is
-   near the limit of what flight-time measurement resolves. It is deliberately NOT folded
-   into the reported height: a model estimate worth several centimetres would do more
-   damage to a session-to-session history than the bias it removed, so the app reports
-   the bias and keeps the conservative number. */
+/* What the clearance line costs — and, since v0.9.4, pays back. The airborne clock
+   starts when the feet cross a line c above the floor and stops when they fall back
+   through it. If the feet leave and land at the floor line and travel rigidly with the
+   body, the foot's height above the floor is a parabola h(t) = (g/8)(T² − (2t − T)²)
+   that reads exactly c at both crossings of the detected window, so the detected
+   duration obeys t_d = √(T² − 8c/g). Inverting it — the closed form the verification
+   workbook reproduces line by line — gives
+       T = √(t_d² + 8c/g)      and      h = g·T²/8 = g·t_d²/8 + c
+   The uncorrected height is low by EXACTLY the clearance: no jump-height term, no
+   frame-rate term. That identity is why v0.9.4 applies the correction instead of
+   merely reporting it: the old release-notes reason ("a model estimate could damage
+   the session history") is what RULES_VERSION exists for — scores stamped rules-0.10
+   stay comparable to each other and simply do not mix with rules-0.11.
+   Assumptions, stated in the report row too: SYMMETRIC CROSSING (the foot leaves and
+   lands at the same height — a forefoot landing with the heel low shrinks the true
+   gap) and a RIGID FOOT (a foot that flexes after toe-off shrinks it too). Both miss
+   in the same direction: after the correction any residue is a slight OVERSHOOT, and
+   the Height A/B hip-rise cross-check is the guard that catches a clip where the
+   residue is not small. When the clearance rivals the detected height itself, the row
+   says so: that flight is near the limit of what flight-time measurement resolves. */
+function correctedFlightSec(tDetSec, clearanceM) {
+  if (!(tDetSec > 0)) return null;
+  return clearanceM > 0 ? Math.sqrt(tDetSec * tDetSec + 8 * clearanceM / GRAV) : tDetSec;
+}
+/* The exact height cost of the clearance line under the model above: one clearance,
+   independent of the flight time. Null when either input is missing — a bias figure
+   is never a confident zero for a flight that was not measured. */
 function clearanceBiasM(thrM, tFlightSec) {
   if (!(thrM > 0) || !(tFlightSec > 0)) return null;
-  const v0 = GRAV * tFlightSec / 2, d = thrM / v0;
-  return v0 * d + GRAV * d * d / 2;
+  return thrM;
 }
 
 function analyzeJump(samples, cfg) {
@@ -1199,7 +1209,8 @@ function analyzeJump(samples, cfg) {
   const hipRise = Math.max(0, hip[apex] - base);
   const fpsEff = samples.length > 1 ? (samples.length - 1) / (samples.at(-1).t - samples[0].t) : 0;
   const airborneFrac = footUp.filter(h => h > thr).length / n;
-  let hFromFlight = flightHeightM(tFlight) ?? 0;
+  let hDet = flightHeightM(tFlight) ?? 0;                                     // the DETECTED flight above the line, uncorrected
+  let hFromFlight = flightHeightM(correctedFlightSec(tFlight, thr)) ?? hDet;  // + the closed-form clearance ends
   const agrees = hipRise > 0.02 && hFromFlight > hipRise * 0.45 && hFromFlight < hipRise * 2.2;
   /* ── Athlete-confirmed frames (Review-the-frames panel) ───────────────────
      Broadcast and gym footage defeats the foot-height detector: strides,
@@ -1220,7 +1231,8 @@ function analyzeJump(samples, cfg) {
     let a2 = i0; for (let k = i0; k <= i1; k++) if (hip[k] > hip[a2]) a2 = k;
     apex = a2;
     tFlight = Math.max(0, tLand - tTakeoff) * kT;
-    hFromFlight = flightHeightM(tFlight) ?? 0;
+    hDet = flightHeightM(tFlight) ?? 0;
+    hFromFlight = hDet;   // a human marked the contact frames themselves — there is no clearance line to correct for
   }
   /* A confirmed flight skips the hip-rise cross-check (a human verified the
      feet left the floor) but keeps the plausibility guards — an unconverted
@@ -1228,8 +1240,14 @@ function analyzeJump(samples, cfg) {
   const flightValid = manualConfirm
     ? (tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 8)
     : (tFlight >= 0.10 && tFlight <= 1.2 && fpsEff >= 12 && agrees);
-  let jumpH, method;
-  if (flightValid) { jumpH = flightHeightM(tFlight) ?? 0; method = manualConfirm ? "flight time (athlete-confirmed takeoff & landing)" : "flight time (sub-frame interpolated)"; }
+  let jumpH, method, tFlightTrue = null;
+  if (flightValid) {
+    /* The graded flight is the detected one plus the closed-form clearance ends —
+       except on athlete-confirmed times, where the human read the contacts directly. */
+    tFlightTrue = manualConfirm ? tFlight : (correctedFlightSec(tFlight, thr) ?? tFlight);
+    jumpH = flightHeightM(tFlightTrue) ?? 0;
+    method = manualConfirm ? "flight time (athlete-confirmed takeoff & landing)" : "flight time (sub-frame, clearance-corrected)";
+  }
   else { /* Fallback: how far the hips rose above the STANDING baseline. Measuring from
             the crouch bottom instead adds the whole countermovement depth to the
             "jump height" — a real clip reported 43.8 in when the hips only rose 21 in
@@ -1311,7 +1329,7 @@ function analyzeJump(samples, cfg) {
      they scale with it, so one bad frame search turns into a 36 kW "athlete". */
   const mass = cfg.bodyweightKg + cfg.loadKg;
   const jumpSanity = jumpH > 0 && jumpH < 1.2;             // >1.2 m of CoM rise is not a jump
-  const v0 = flightValid && jumpSanity ? g * tFlight / 2 : Math.sqrt(2 * g * Math.max(0, Math.min(jumpH, 1.2)));
+  const v0 = flightValid && jumpSanity ? g * tFlightTrue / 2 : Math.sqrt(2 * g * Math.max(0, Math.min(jumpH, 1.2)));
   const powerW = mass * g * v0;                  // mean propulsive power estimate
   const wattsPerKg = powerW / cfg.bodyweightKg;
   const rateRPE = jumpCm > 0 ? (cfg.loadKg > 0 ? "loaded" : "bodyweight") : "n/a";
@@ -1404,7 +1422,7 @@ function analyzeJump(samples, cfg) {
     const i0 = r.a, i1 = r.b;
     const tT = subFrameEdge(samples, footUp, i0, i0 + 1, thr), tL = subFrameEdge(samples, footUp, i1 - 1 < i0 ? i0 : i1 - 1, i1, thr);
     const tf = Math.max(0, tL - tT) * kT;
-    const hF = g * tf * tf / 8;
+    const hF = flightHeightM(correctedFlightSec(tf, thr)) ?? 0;   // same correction as the scored flight — breakdown and score can never disagree
     const rise = Math.max(...hip.slice(i0, i1 + 1)) - base;
     const bad = [];
     if (tf < 0.10) bad.push("flight too short to time");
@@ -1448,29 +1466,30 @@ function analyzeJump(samples, cfg) {
         landingFrame !== null ? `first frame with the feet back below the flight line (sub-frame crossing at ${tLand.toFixed(3)} s) · knee absorption is measured from this frame forward 0.35 s` : "touchdown happens after the last frame — the landing must be in the video for absorption to be measured; re-shoot keeping the camera on the athlete through the landing, or mark the frame in the Review panel"],
       /* Task 2 — the two estimates are different quantities; name and show both. */
       ["Height A — flight time", hFromFlight > 0.01 ? showIn(hFromFlight * 100) : "n/a",
-        flightValid ? `h = g·t²/8 from a ${(tFlight * 1000).toFixed(0)} ms flight, sub-frame interpolated @ ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`
+        flightValid ? (manualConfirm
+          ? `h = g·t²/8 from a ${(tFlight * 1000).toFixed(0)} ms flight whose contact frames you marked — no clearance correction applies to a human-confirmed clock`
+          : `h = g·t²/8 from a ${(tFlightTrue * 1000).toFixed(0)} ms flight: ${(tFlight * 1000).toFixed(0)} ms detected above the clearance line + the closed-form ends, sub-frame interpolated @ ${samplesInfo ? samplesInfo.effective : fpsEff.toFixed(0)} fps`)
           : `flight read ${(tFlight * 1000).toFixed(0)} ms but was rejected — ${whyNoFlight}`],
       ["Height B — hip rise (standing→apex)", showIn(hipRise * 100), "context only — pixel-calibrated approximation, NOT the graded jump height; camera zoom/pan inflates it"],
       ["Height A/B agreement check", (hipRise > 0.02 && hFromFlight > 0.01) ? `${(Math.min(hFromFlight, hipRise) / Math.max(hFromFlight, hipRise) * 100).toFixed(0)}%` : "n/a",
         (hipRise > 0.02 && hFromFlight > 0.01) ? (agrees ? "methods agree — height is consistent" : "DISAGREE — timing or scale is wrong; scrub takeoff & landing to inspect") : "only one method had usable data"],
       /* Task 1's other half, answered where the height is shown rather than buried in
          the code. The flight clock starts when the feet CLEAR a line above the floor and
-         stops when they fall back through it, not at floor contact, so the true flight is
-         longer than the timed one and the height reads low. What it costs is computed
-         from the same constant-g model — corrected − uncorrected ≈ one clearance, the
-         identity the workbook asks to be checked — and printed as an UPPER bound, because
-         the model assumes the foot crosses the line at the centre-of-mass takeoff speed
-         while a swinging foot crosses it faster: the real gap is smaller, and the figure
-         is largest for the smallest jumps, which is itself the useful warning. It is
-         deliberately NOT applied: a correction that is a model estimate, worth several
-         centimetres on a small jump, would do more damage to a session-to-session history
-         than the bias it removed. The graded number stays the conservative one. */
-      ["Takeoff clearance line", flightValid && tFlight > 0
-        ? `${showCm(thr * 100)} above the floor line · height is LOW by up to ${showIn(clearanceBiasM(thr, tFlight) * 100, 1)}`
+         stops when they fall back through it, not at floor contact. Under the rigid-foot
+         model the true flight is longer by the closed form T = √(t² + 8c/g), which costs
+         the height EXACTLY the clearance — so v0.9.4 applies it, prints the uncorrected
+         figure beside it, and forbids the correction entirely on athlete-confirmed
+         flights, where a human already read the contacts. rules-0.10 heights were the
+         uncorrected ones; they do not mix, and the rules stamp says so. */
+      ["Takeoff clearance line", flightValid
+        ? (manualConfirm
+          ? `${showCm(thr * 100)} above the floor line · correction NOT applied — contact frames were marked by the athlete`
+          : `${showCm(thr * 100)} above the floor line · +${showIn(clearanceBiasM(thr, tFlight) * 100, 1)} APPLIED (uncorrected height would be ${showIn(hDet * 100, 1)})`)
         : showCm(thr * 100) + " above the floor line",
-        flightValid && tFlight > 0
-          ? `the airborne clock waits for the feet to clear this line and stops when they fall back through it, so about ${Math.round((thr / (GRAV * tFlight / 2)) * 1000)} ms is uncounted at each end of the flight. Re-timing the same model across the whole window (v₀ = g·t/2, Δ ≈ clearance/v₀) adds ${showIn(clearanceBiasM(thr, tFlight) * 100, 1)} — corrected minus uncorrected ≈ the clearance, as the method expects. Upper bound: a swinging foot crosses the line faster than the body's centre rises, so the true gap is smaller, and this figure is largest on the smallest jumps${clearanceBiasM(thr, tFlight) > hFromFlight ? " — here it is larger than the height itself, which means this flight is near the limit of what the method can resolve" : ""}. Reported, deliberately not applied: the graded height stays the conservative one, so your sessions stay comparable to each other.`
-          : "no validated flight was timed, so there is nothing to correct — and nothing is corrected automatically"],
+        flightValid && !manualConfirm
+          ? `the airborne clock waits for the feet to cross this line and stops when they fall back through it; the closed form T = √(t² + 8c/g) puts back about ${Math.round(((tFlightTrue - tFlight) / 2) * 1000)} ms at each end, which under the model costs exactly the clearance — independent of jump height and frame rate — and the graded height above includes it. Model assumptions: the feet leave and land at the floor line and travel rigidly with the body; a forefoot landing or a foot that flexes mid-air makes the true gap smaller, so any residue is a slight OVER-correction, and the Height A/B check is the guard against a clip where it is not.${thr > hDet ? " Here the clearance exceeds the detected height itself — this flight is near the limit of what the method can resolve, so treat its height as soft." : ""}`
+          : flightValid ? "a human read the takeoff and landing contacts directly, so the line the automatic clock waits for does not enter this measurement"
+            : "no validated flight was timed, so there is nothing to correct — and nothing is corrected automatically"],
       ["Countermovement depth", showIn(depthCm, 1), `${showCm(depthCm)} · ${parallaxOK ? "clear dip" : "⚠ shallow/no crouch"}`],
       ["Knee angle at bottom", `${knee.toFixed(0)}°`, knee > 130 ? "shallow" : knee >= 80 ? "good" : "deep"],
       ["Trunk lean @ takeoff", `${leanTakeoff.toFixed(0)}°`, ""],
@@ -2062,7 +2081,7 @@ function analyzeBurpee(samples, cfg) {
     }
     const getUp = fl ? (fl.t0 - samples[f.b].t) * kT : null;
     const tFlight = fl ? (fl.t1 - fl.t0) * kT : null;
-    const h = flightHeightM(tFlight);
+    const h = flightHeightM(correctedFlightSec(tFlight, thrA) ?? tFlight);   // same closed-form correction as the Jump tab
     const why = [];
     if (!fl) why.push("no jump after the push-up");
     else if (tFlight < 0.12) why.push("no real jump (flight too short)");
@@ -2108,7 +2127,7 @@ function analyzeBurpee(samples, cfg) {
        push-up in front of it is recorded as a broken chain and left those fields empty,
        but the jump is still there on the film and the graph has to say how high it was. */
     const tf = r.tFlight ?? (r.fl.t1 - r.fl.t0) * kT;
-    const hFly = Number.isFinite(r.h) && r.h > 0 ? r.h : (flightHeightM(tf) ?? 0);
+    const hFly = Number.isFinite(r.h) && r.h > 0 ? r.h : (flightHeightM(correctedFlightSec(tf, thrA)) ?? 0);
     const agrees = hipRise !== null && hipRise > 0.02 && hFly > hipRise * 0.45 && hFly < hipRise * 2.2;
     r.apexT = samples[ai].t; r.hipRise = hipRise; r.agrees = agrees;
     takeoffTimes.push({ t0: r.fl.t0, landT: r.fl.t1, apexT: samples[ai].t,
@@ -2177,17 +2196,17 @@ function analyzeBurpee(samples, cfg) {
       ["Push-up position", variant === "knee" ? "Knee variation" : "Standard (toes)", cfg.variant === "auto" || !cfg.variant ? "auto-detected" : "user filter"],
       ["Push-up depth (elbow @ bottom)", elbowMed !== null ? `${elbowMed.toFixed(0)}°` : "n/a", elbowMed !== null && elbowMed <= 100 ? "chest down ✓" : "shallow"],
       ["Floor → air transition", getUpMed !== null ? `${getUpMed.toFixed(2)} s` : "n/a", getUpMed !== null && getUpMed <= 1.2 ? "explosive ✓" : getUpMed !== null && getUpMed <= 2 ? "acceptable" : "grinding"],
-      ["Flight time", flightMed !== null ? `${(flightMed * 1000).toFixed(0)} ms` : "n/a", ""],
+      ["Flight time", flightMed !== null ? `${(flightMed * 1000).toFixed(0)} ms` : "n/a", flightMed !== null ? `detected above the clearance line · +${Math.round(((correctedFlightSec(flightMed, thrA) ?? flightMed) - flightMed) * 1000)} ms closed-form ends added before the height below is computed` : ""],
       ["Jump height (flight-time)", hMed !== null ? showIn(hMed * 100) : "n/a", hMed !== null ? showCm(hMed * 100) : "no flight detected"],
-      /* The same clearance bias the Jump tab discloses, because it is the SAME shared
-         threshold and the SAME height function — a mode that stayed silent about the bias
-         would be the two-modes-disagreeing bug wearing a different hat. Burpee jumps are
-         small, so the bound is usually a large share of the height: that is disclosed too. */
+      /* The same clearance correction the Jump tab applies, because it is the SAME shared
+         threshold and height model — a mode that stayed silent about the bias would be
+         the two-modes-disagreeing bug wearing a different hat. Burpee jumps are small,
+         so the correction is a large share of the height: that is disclosed too. */
       ["Takeoff clearance line", flightMed !== null
-        ? `${showCm(thrA * 100)} above the floor line · this height is LOW by up to ${showIn(clearanceBiasM(thrA, flightMed) * 100, 1)}`
+        ? `${showCm(thrA * 100)} above the floor line · +${showIn(clearanceBiasM(thrA, flightMed) * 100, 1)} APPLIED to the flight-time height`
         : `${showCm(thrA * 100)} above the floor line`,
         flightMed !== null
-          ? `identical model to the Jump tab (v₀ = g·t/2, Δ ≈ clearance/v₀), and the same rules apply: an upper bound, about ${Math.round((thrA / (GRAV * flightMed / 2)) * 1000)} ms uncounted at each end of the flight${clearanceBiasM(thrA, flightMed) > (hMed || 0) ? ", larger here than the height itself because burpee jumps are short — treat the flight-time height as a floor, not an estimate" : ""}. Reported, deliberately not applied.`
+          ? `identical closed-form model to the Jump tab: the detected flight-time height is low by exactly the clearance — independent of jump height and frame rate — so the height rows above include it, about ${Math.round(((correctedFlightSec(flightMed, thrA) ?? flightMed) - flightMed) / 2 * 1000)} ms uncounted at each end of the flight${thrA * 2 > (hMed || 0) ? ", and here the clearance rivals the jump itself because burpee flights are short — the hip-rise row is what keeps that honest" : ""}`
           : "no flight was detected, so no flight-time height is being claimed"],
       feat ? ["Jump height (hips actually rose)", feat.hipRise !== null ? showIn(feat.hipRise * 100) : "n/a",
         feat.valid ? `the flight time and the hip rise agree on this jump${hMed === null ? " — the row above only averages chains that passed every rule" : ""}`
@@ -2288,9 +2307,13 @@ function analyzeBurpee(samples, cfg) {
 /* ── the pass rule, exactly as the method section states it (Fig. 4(b), Section IV.F) ──
    Every number here is the paper's, and the rule is PRINTED next to the verdict: a
    pass criterion nobody can read is administrator judgement, not a measurement. */
-/* topGate/bottomLimit = elbow angles · chordMax/sagMax/pikeMax/breakAllow = degrees ·
-   motionPx/motionL/motionY = the descent/ascent onset threshold (px, body lengths, excursion) */
-const PUSH_RULE = { topGate: 145, bottomLimit: 105, chordMax: 16, sagMax: 14, pikeMax: 14, breakAllow: 10, motionPx: 6, motionL: 0.025, motionY: 0.18 };
+/* topGate/bottomLimit = elbow angles · sagMax/pikeMax = the SIGNED body-line limits, degrees · breakAllow = degrees, smoothness only ·
+   motionPx/motionL/motionY = the descent/ascent onset threshold (px, body lengths, excursion).
+   There is deliberately NO unsigned chord limit: the chord offset's magnitude equals whichever of
+   sag / pike is non-zero, so an unsigned limit set above the signed pair (the published suite's
+   16° vs 14° — audit finding E1) can never bind and only inflates how many gates the rule claims
+   to have. The signed pair IS the body-line rule. */
+const PUSH_RULE = { topGate: 145, bottomLimit: 105, sagMax: 14, pikeMax: 14, breakAllow: 10, motionPx: 6, motionL: 0.025, motionY: 0.18 };
 const PUSH_RULE_INCLINE = 158;   // the paper's extension gate for the incline variant
 
 function analyzePushUp(samples, cfg) {
@@ -2515,14 +2538,13 @@ function analyzePushUp(samples, cfg) {
       bad.push(`no lockout: top elbow ${topElbow.toFixed(0)}° under the ${PUSH_RULE.topGate}° gate`);
     if (armReadable && elbowAt > PUSH_RULE.bottomLimit)
       bad.push(`depth: elbow ${elbowAt.toFixed(0)}° over the ${PUSH_RULE.bottomLimit}° bottom limit`);
-    if (Math.abs(chord) > PUSH_RULE.chordMax)
-      bad.push(`chord offset ${Math.abs(chord).toFixed(1)}° over the ${PUSH_RULE.chordMax}° limit`);
+    /* Body-line rule: the signed pair only — see the PUSH_RULE comment for why an
+       unsigned chord limit would be a gate that can never bind. */
     if (chord > PUSH_RULE.sagMax) bad.push(`hip sag ${chord.toFixed(1)}° over the ${PUSH_RULE.sagMax}° limit`);
     if (-chord > PUSH_RULE.pikeMax) bad.push(`hip pike ${(-chord).toFixed(1)}° over the ${PUSH_RULE.pikeMax}° limit`);
     /* how close this rep came to the binding body-line limit (1.0 = exactly at it), so one
        number can rank reps by line quality and the set is judged by its WORST rep */
-    const lineWorst = Math.max(Math.abs(chord) / PUSH_RULE.chordMax,
-                               Math.max(0, chord) / PUSH_RULE.sagMax, Math.max(0, -chord) / PUSH_RULE.pikeMax);
+    const lineWorst = Math.max(Math.max(0, chord) / PUSH_RULE.sagMax, Math.max(0, -chord) / PUSH_RULE.pikeMax);
     geom.push({
       t: samples[sp.b].t, i: sp.b, elbow: elbowAt, topElbow, topT: sp.top ? samples[sp.top.i].t : null,
       depthBody, dropBody, chord, sag: Math.max(0, chord), pike: Math.max(0, -chord), brk, lineWorst,
@@ -2621,7 +2643,7 @@ function analyzePushUp(samples, cfg) {
       ["Depth — shoulder @ bottom", medD.toFixed(2) + " body-lengths", "the method's second depth: shoulder relative to the elbow, over body length"],
       ["Body line (chord offset)", `${worstSide(geom).chord >= 0 ? "+" : "\u2212"}${Math.abs(worstLineChord(geom)).toFixed(1)}\u00b0 ` +
         (worstLineChord(geom) > 0 ? "sag" : worstLineChord(geom) < 0 ? "pike" : "straight"),
-        `signed, + = sag / \u2212 = pike · limits ${PUSH_RULE.sagMax}\u00b0 sag, ${PUSH_RULE.pikeMax}\u00b0 pike, ${PUSH_RULE.chordMax}\u00b0 unsigned`],
+        `signed, + = sag / \u2212 = pike · limits ${PUSH_RULE.sagMax}\u00b0 sag, ${PUSH_RULE.pikeMax}\u00b0 pike`],
       ["Break angle @ hip", `${med(geom.map(g => g.brk)).toFixed(0)}\u00b0`,
         `straight reads 0\u00b0 · the ${PUSH_RULE.breakAllow}\u00b0 allowance enters the SMOOTHNESS score only, never the pass rule`],
       ["Hip wobble", pct(med(geom.map(g => g.hipWobble))), "SD of the shoulder\u2192hip offset across the rep"],
@@ -2780,8 +2802,7 @@ function pushPerspective(reps, depth, cfg, variant, rule = PUSH_RULE, armReadabl
   rows.push({ tier: "rule", txt:
     `THE RULE THIS SCORE APPLIES (the method's own numbers, so the verdict is auditable): counted as a rep only if ` +
     `the elbow reaches the ${rule.topGate}\u00b0 extension gate at a top, the elbow comes to ${rule.bottomLimit}\u00b0 or lower at the bottom, ` +
-    `and the hip stays within ${rule.chordMax}\u00b0 of the shoulder\u2192${rule.support} line with no more than ${rule.sagMax}\u00b0 of sag or ` +
-    `${rule.pikeMax}\u00b0 of pike. The break angle at the hip does NOT gate a rep: its ${rule.breakAllow}\u00b0 allowance feeds the ` +
+    `and the hip breaks no more than ${rule.sagMax}\u00b0 toward sag or ${rule.pikeMax}\u00b0 toward pike from the shoulder\u2192${rule.support} line. The break angle at the hip does NOT gate a rep: its ${rule.breakAllow}\u00b0 allowance feeds the ` +
     `smoothness score only. Every length is a ratio of the median shoulder\u2192${rule.support} distance in the frame, so no push-up ` +
     `number here depends on how far the camera stood or on the stature typed in.` +
     (armReadable ? "" :
@@ -2827,7 +2848,7 @@ function pushFeedback(m) {
   else if (sag) add("warn", "Body line", `Hips ${sag.sag.toFixed(1)}° below the line on the worst rep — legal under ${R.sagMax}°, but a sag that grows rep to rep is the core fatiguing first. End the set when it appears, or split into three shorter sets.`);
   if (pike && pike.pike > R.pikeMax) add("bad", "Body line", `This one pikes rather than sags: the hips sit ${pike.pike.toFixed(1)}° ABOVE the shoulder→${m.lineName.split("–").pop()} line, past the ${R.pikeMax}° allowance, which is the body routing the work away from the chest and onto the front of the shoulder. Press the hips forward into the line — the same cue as a hollow-body hold — and check the hands aren't too far ahead of the shoulders.`);
   else if (pike) add("warn", "Body line", `Slight pike (${pike.pike.toFixed(1)}° above the line). Under the ${R.pikeMax}° limit, but it shortens the chest's range: think ribs down, hips in line with the shoulders.`);
-  if (!sag && !pike) add("good", "Body line", `Textbook line: worst rep only ${Math.abs(worstLineChord(m.geom)).toFixed(1)}° off the shoulder→${m.lineName.split("–").pop()} chord, well inside ${R.chordMax}° unsigned. Ear–shoulder–hip–support stayed one straight line — that rigidity is the whole point of the push-up.`);
+  if (!sag && !pike) add("good", "Body line", `Textbook line: worst rep only ${Math.abs(worstLineChord(m.geom)).toFixed(1)}° off the shoulder→${m.lineName.split("–").pop()} chord, well inside the ±${R.sagMax}° sag/pike allowance. Ear–shoulder–hip–support stayed one straight line — that rigidity is the whole point of the push-up.`);
 
   /* Fatigue slope for the push-up: the line's sag per rep, trended. Sag growth
      is THE core-gives-out signal, and it usually appears before the rep fails. */
@@ -2893,7 +2914,7 @@ const status = (t, bad) => { statusMsg.textContent = t; statusMsg.style.color = 
    threshold, which a "rules changed?" question would have answered wrong. Stored as
    prov.rules with every session and REQUIRED to match before two scores are compared,
    so "the score dropped 12 points" can never silently mean "the ruler changed". */
-const RULES_VERSION = "rules-0.10";
+const RULES_VERSION = "rules-0.11";
 
 /* The footer build line used to be typed by hand and drifted two releases behind the
    code — enough to make a shipped change look unshipped. Written from APP_VERSION now,
@@ -3309,8 +3330,8 @@ function pushFigures(rep, kT) {
   const chordPts = per.map((g, i) => ({ x: i + 1, y: g.chord }));
   const brkPts = per.map((g, i) => ({ x: i + 1, y: g.brk }));
   const vals = [...chordPts, ...brkPts].map(p => p.y);
-  const yLo = Math.min(-rule.pikeMax, -rule.chordMax, ...vals) - 2;
-  const yHi = Math.max(rule.sagMax, rule.chordMax, rule.breakAllow, ...vals) + 2;
+  const yLo = Math.min(-rule.pikeMax, ...vals) - 2;
+  const yHi = Math.max(rule.sagMax, rule.breakAllow, ...vals) + 2;
   const cLine = chartCanvas({
     title: "Body line at each rep \u2014 signed chord offset and break angle",
     xLabel: "repetition, in order", yLabel: "degrees (signed: + sag / \u2212 pike)",
@@ -3320,19 +3341,17 @@ function pushFigures(rep, kT) {
              { color: "#64748b", dash: [4, 6], pts: brkPts, dots: true },
              { color: "#d97706", pts: [{ x: 0.6, y: rule.sagMax }, { x: per.length + 0.4, y: rule.sagMax }] },
              { color: "#d97706", pts: [{ x: 0.6, y: -rule.pikeMax }, { x: per.length + 0.4, y: -rule.pikeMax }] },
-              { color: "rgba(217,119,6,0.45)", dash: [3, 5], pts: [{ x: 0.6, y: rule.chordMax }, { x: per.length + 0.4, y: rule.chordMax }] },
-              { color: "rgba(217,119,6,0.45)", dash: [3, 5], pts: [{ x: 0.6, y: -rule.chordMax }, { x: per.length + 0.4, y: -rule.chordMax }] },
               { color: "#a8a29e", dash: [2, 7], pts: [{ x: 0.6, y: rule.breakAllow }, { x: per.length + 0.4, y: rule.breakAllow }] }],
     legend: [{ label: "chord offset (signed)", color: "#2563eb" },
              { label: "break angle \u00b7 not a gate", color: "#64748b" },
-             { label: `gates +${rule.sagMax}\u00b0 / \u2212${rule.pikeMax}\u00b0 \u00b7 ceiling \u00b1${rule.chordMax}\u00b0`, color: "#d97706" },
+             { label: `gates +${rule.sagMax}\u00b0 sag / \u2212${rule.pikeMax}\u00b0 pike`, color: "#d97706" },
              { label: `break allowance ${rule.breakAllow}\u00b0`, color: "#a8a29e" }]
   });
   const capLine =
     `Blue = the CHORD OFFSET at each rep's bottom: the hip's vertical distance from the shoulder\u2192${gm.support || "support"} line, written as an angle ` +
     `(atan of that distance over body length), signed so the two faults the method separates stay separate \u2014 positive is a SAG (hip below the line), ` +
     `negative a PIKE (hip above it). A straight body reads zero on the dashed grey line. Amber = the +${rule.sagMax}\u00b0 sag and \u2212${rule.pikeMax}\u00b0 pike ` +
-    `GATES, and the faint amber pair the ${rule.chordMax}\u00b0 unsigned CEILING: a blue point outside the gates is what put the \u2717 on that row of the ` +
+    `GATES \u2014 the only body-line limits the rule applies: a blue point outside them is what put the \u2717 on that row of the ` +
     `breakdown. Slate = the BREAK angle at the hip \u2014 the angle between the shoulder\u2192hip and hip\u2192support segments, so a straight body reads 0\u00b0 ` +
     `whatever the camera angle. The pale dotted line is its ${rule.breakAllow}\u00b0 allowance, and only the amount PAST that line feeds smoothness; the ` +
     `break angle does NOT gate a rep, so a tall slate point with a small blue point is a legal rep that was merely untidy. Both measures are ` +

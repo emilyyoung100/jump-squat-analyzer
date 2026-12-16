@@ -34,7 +34,7 @@ const LM = {
 
 const CONSTANTS = /^(?:const|let)\s+(mid|dist|med|avg|FOOT_PTS|LB_PER_KG|CM_PER_IN|KG_PER_LB|GRAV|flightThrM)\b/;
 const FNS = ["function ang(a, b, c)", "function smooth(a, w = 5)", "function footLowY(pts)",
-             "function flightHeightM(tFlightSec)", "function clearanceBiasM(thrM, tFlightSec)",
+             "function flightHeightM(tFlightSec)", "function correctedFlightSec(tDetSec, clearanceM)", "function clearanceBiasM(thrM, tFlightSec)",
              "function subFrameEdge(samples, trace, a, b, level)",
              "function bodyScale(samples, heightCm)", "function ramp(x, pts)",
              "function formDrift(vals, opts)", "function loadExpectedAdjust(cfg)",
